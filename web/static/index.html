@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Colloquy</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Colloquy</h1>
+    <button id="toggle" type="button">Start</button>
+  </header>
+  <main>
+    <p class="status">
+      <span id="connection" role="status">Not connected</span>
+      <span id="microphone" role="status">Microphone off</span>
+    </p>
+    <ul id="errors" role="alert"></ul>
+    <ol id="conversation" aria-live="polite"></ol>
+    <div id="transcript" hidden>
+      <p class="speaker">You</p>
+      <p><span id="stable"></span> <span id="provisional" class="muted"></span></p>
+    </div>
+    <form id="composer">
+      <input id="message" type="text" aria-label="Message" placeholder="Message" autocomplete="off" disabled>
+      <button id="send" type="submit" disabled>Send</button>
+    </form>
+    <details>
+      <summary>Timing</summary>
+      <dl>
+        <dt>End of speech to submitted turn</dt>
+        <dd id="timing-turn">–</dd>
+        <dt>Submitted turn to first reply text</dt>
+        <dd id="timing-text">–</dd>
+        <dt>Submitted turn to first reply audio</dt>
+        <dd id="timing-audio">–</dd>
+        <dt>Interruption to decision</dt>
+        <dd id="timing-interruption">–</dd>
+      </dl>
+    </details>
+  </main>
+</body>
+</html>

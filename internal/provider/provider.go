@@ -1,0 +1,52 @@
+// Package provider defines the speech and agent services a session uses.
+// docs/contracts.md describes their meaning.
+package provider
+
+import "context"
+
+// Recognizer turns speech into text.
+type Recognizer interface {
+	// Open starts a stream that lives until ctx is cancelled or Close is called.
+	Open(ctx context.Context) (RecognitionStream, error)
+}
+
+// RecognitionStream accepts audio in the protocol's input format. One goroutine
+// may call SendAudio while another calls Receive.
+type RecognitionStream interface {
+	SendAudio(ctx context.Context, pcm []byte) error
+	// Receive blocks until the transcript changes or the stream fails.
+	Receive(ctx context.Context) (Transcript, error)
+	Close() error
+}
+
+// Transcript is the state of the current utterance. Both texts are cumulative
+// for the utterance, not increments.
+type Transcript struct {
+	// Stable text will not change. It does not mean the user has finished.
+	Stable string
+	// Provisional text follows Stable and may still be revised.
+	Provisional string
+	// EndOfTurn says the user has finished: Stable is the complete turn,
+	// Provisional is empty, and the next Transcript starts a new utterance.
+	EndOfTurn bool
+}
+
+// Synthesizer turns one phrase into speech.
+type Synthesizer interface {
+	// Synthesize calls emit, in order, with chunks of audio in the protocol's
+	// output format, each holding whole samples. It returns after the last
+	// chunk, or with an error if emit fails or ctx is cancelled, and never
+	// calls emit after returning. It is safe for concurrent use.
+	Synthesize(ctx context.Context, text string, emit func(pcm []byte) error) error
+}
+
+// Responder sends one user message to the agent.
+type Responder interface {
+	// Respond submits message exactly once, without retrying. It calls accepted,
+	// at most once and before emit, when the agent has received the message, so
+	// that a later message may be submitted. It calls emit with increments of public assistant text only. It returns nil only when
+	// the reply completed. After an error the message may or may not have been
+	// acted on, so it must not be sent again. Cancelling ctx stops listening
+	// and does not promise to stop the agent. It is safe for concurrent use.
+	Respond(ctx context.Context, message string, accepted func(), emit func(text string) error) error
+}

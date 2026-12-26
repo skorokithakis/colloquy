@@ -1,0 +1,116 @@
+:root {
+  color-scheme: light dark;
+  --background: light-dark(#fff, #141414);
+  --text: light-dark(#1a1a1a, #ececec);
+  --muted: light-dark(#5c5c5c, #a3a3a3);
+  --line: light-dark(#8a8a8a, #707070);
+  --error: light-dark(#a4161a, #ff8a8a);
+  --space: 1rem;
+  --radius: 0.375rem;
+}
+
+body {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: var(--space);
+  background: var(--background);
+  color: var(--text);
+  font: 1rem/1.5 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space);
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.5rem;
+}
+
+button,
+input {
+  min-height: 2.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0 var(--space);
+}
+
+button {
+  min-width: 5rem;
+  cursor: pointer;
+}
+
+button:disabled,
+input:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 var(--space);
+}
+
+.status,
+.muted,
+.speaker,
+details {
+  color: var(--muted);
+}
+
+ul,
+ol {
+  list-style: none;
+  padding: 0;
+}
+
+#errors {
+  color: var(--error);
+}
+
+#conversation li {
+  border-top: 1px solid var(--line);
+}
+
+.speaker {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.speaker {
+  margin-bottom: 0;
+}
+
+.speaker + p {
+  margin-top: 0;
+  white-space: pre-wrap;
+}
+
+#composer {
+  display: flex;
+  gap: 0.5rem;
+  margin: var(--space) 0;
+}
+
+#message {
+  flex: 1;
+  min-width: 0;
+}
+
+dt {
+  margin-top: 0.5rem;
+}
+
+dd {
+  margin: 0;
+  color: var(--text);
+}

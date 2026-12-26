@@ -1,0 +1,556 @@
+// Package session coordinates the turns, replies and playback of one browser
+// session. docs/contracts.md describes the messages and their ordering.
+package session
+
+import (
+	"context"
+	"log"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"colloquy/internal/protocol"
+	"colloquy/internal/provider"
+)
+
+const (
+	// maximumUnplayedSegments bounds how far synthesis runs ahead of playback:
+	// one segment being heard and one ready to follow it.
+	maximumUnplayedSegments = 2
+	// maximumQueuedPhrases bounds the text waiting to be spoken. It is several
+	// minutes of speech; a reply beyond that is better read than heard.
+	maximumQueuedPhrases = 32
+	// microphoneQueueChunks is several seconds of audio. A recognizer that falls
+	// further behind than this is treated as failed, because dropping samples
+	// would silently corrupt the transcript and blocking would stop keepalives.
+	microphoneQueueChunks = 256
+)
+
+type timing struct {
+	// quietGrace is how long recognized words may trail the end of detected
+	// speech before it counts as a false alarm.
+	quietGrace time.Duration
+	// speechLimit answers a detection that never goes quiet and yields no words.
+	speechLimit time.Duration
+	// replyPause is how long the reply may stall before a sentence at the end of
+	// the buffer is spoken, for example while the agent runs a tool.
+	replyPause time.Duration
+}
+
+var defaultTiming = timing{quietGrace: time.Second, speechLimit: 5 * time.Second, replyPause: 500 * time.Millisecond}
+
+// New returns the function that runs one session with these providers. It
+// satisfies server.SessionFunc.
+func New(recognizer provider.Recognizer, synthesizer provider.Synthesizer, responder provider.Responder) func(context.Context, protocol.Connection) error {
+	return newSessionFunc(recognizer, synthesizer, responder, defaultTiming)
+}
+
+func newSessionFunc(recognizer provider.Recognizer, synthesizer provider.Synthesizer, responder provider.Responder, timing timing) func(context.Context, protocol.Connection) error {
+	return func(ctx context.Context, connection protocol.Connection) error {
+		ctx, cancel := context.WithCancel(ctx)
+		c := &controller{
+			ctx:          ctx,
+			connection:   connection,
+			recognizer:   recognizer,
+			synthesizer:  synthesizer,
+			responder:    responder,
+			timing:       timing,
+			events:       make(chan event),
+			dispatched:   closed(),
+			replies:      map[uint32]*reply{},
+			unplayed:     map[uint32]bool{},
+			interruption: stoppedTimer(),
+			pause:        stoppedTimer(),
+		}
+		defer c.workers.Wait()
+		defer cancel()
+		return c.run()
+	}
+}
+
+func closed() <-chan struct{} {
+	channel := make(chan struct{})
+	close(channel)
+	return channel
+}
+
+func stoppedTimer() *time.Timer {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	return timer
+}
+
+// event is work for the controller goroutine, which alone owns the session state
+// and sends to the browser. That ordering guarantees no audio of a cancelled
+// segment is sent after its playback.cancel.
+type event func() error
+
+type reply struct {
+	// unspoken is text not yet long enough to form a phrase.
+	unspoken string
+	// muted replies are still shown but no longer spoken.
+	muted bool
+}
+
+type phrase struct {
+	turn uint32
+	text string
+}
+
+type synthesis struct {
+	turn    uint32
+	segment uint32 // Zero until the first audio arrives.
+	cancel  context.CancelFunc
+}
+
+type controller struct {
+	ctx         context.Context
+	connection  protocol.Connection
+	recognizer  provider.Recognizer
+	synthesizer provider.Synthesizer
+	responder   provider.Responder
+	timing      timing
+	events      chan event
+	workers     sync.WaitGroup
+
+	// Recognition is opened by the first microphone frame, so a session that only
+	// types never holds an idle stream.
+	microphone        chan []byte
+	stopRecognition   context.CancelFunc
+	recognitionFailed bool
+	utterance         string
+	lastTurnText      string
+	heardSinceTurn    bool
+
+	turn uint32
+	// dispatched closes once the agent has the latest submission, which the next
+	// one waits for so that messages arrive in order.
+	dispatched <-chan struct{}
+	replies    map[uint32]*reply // Only those still being generated.
+	phrases    []phrase
+	speaking   *synthesis
+	segment    uint32
+	unplayed   map[uint32]bool
+
+	// unanswered counts the speech.started messages awaiting playback.resume.
+	unanswered   int
+	userSpeaking bool
+	// confirmed says words were recognized during the pause, which therefore
+	// lasts until the user stops.
+	confirmed    bool
+	interruption *time.Timer
+	pause        *time.Timer
+}
+
+func (c *controller) run() error {
+	if err := c.send(protocol.Ready{}); err != nil {
+		return err
+	}
+	c.start(c.receive)
+	for {
+		var err error
+		select {
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		case handle := <-c.events:
+			err = handle()
+		case <-c.interruption.C:
+			err = c.answerSpeech()
+		case <-c.pause.C:
+			err = c.speakPausedSentences()
+		}
+		if err != nil {
+			return err
+		}
+		c.speakNext()
+	}
+}
+
+func (c *controller) start(work func()) {
+	c.workers.Add(1)
+	go func() {
+		defer c.workers.Done()
+		work()
+	}()
+}
+
+// post hands an event to the controller goroutine. It fails only when ctx ends.
+func (c *controller) post(ctx context.Context, handle event) error {
+	select {
+	case c.events <- handle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *controller) send(message protocol.ServerMessage) error {
+	return c.connection.Send(c.ctx, message)
+}
+
+func (c *controller) fail(component protocol.Component, message string, cause error) error {
+	log.Printf("%s: %v", component, cause)
+	return c.send(protocol.Failure{Component: component, Message: message})
+}
+
+func (c *controller) receive() {
+	for {
+		message, err := c.connection.Receive(c.ctx)
+		if err != nil {
+			// A failed post means the session is already ending.
+			_ = c.post(c.ctx, func() error { return err })
+			return
+		}
+		if c.post(c.ctx, func() error { return c.handle(message) }) != nil {
+			return
+		}
+	}
+}
+
+func (c *controller) handle(message protocol.ClientMessage) error {
+	switch message := message.(type) {
+	case protocol.Microphone:
+		return c.hear(message.PCM)
+	case protocol.TextInput:
+		if text := strings.TrimSpace(message.Text); text != "" {
+			return c.submit(text, protocol.Typed)
+		}
+	case protocol.SpeechStarted:
+		c.unanswered++
+		c.heardSinceTurn = true
+		c.userSpeaking, c.confirmed = true, false
+		c.interruption.Reset(c.timing.speechLimit)
+	case protocol.SpeechEnded:
+		c.userSpeaking = false
+		if c.confirmed {
+			return c.answerSpeech()
+		}
+		if c.unanswered > 0 {
+			c.interruption.Reset(c.timing.quietGrace)
+		}
+	case protocol.PlaybackProgress:
+		if message.Finished {
+			delete(c.unplayed, message.Segment)
+		}
+	}
+	return nil
+}
+
+func (c *controller) hear(pcm []byte) error {
+	if c.recognitionFailed {
+		return nil
+	}
+	if c.microphone == nil {
+		ctx, cancel := context.WithCancel(c.ctx)
+		c.microphone = make(chan []byte, microphoneQueueChunks)
+		c.stopRecognition = cancel
+		audio := c.microphone
+		c.start(func() { c.recognize(ctx, audio) })
+	}
+	select {
+	case c.microphone <- pcm:
+		return nil
+	default:
+		return c.recognitionStopped(context.DeadlineExceeded)
+	}
+}
+
+func (c *controller) recognize(ctx context.Context, audio <-chan []byte) {
+	defer c.stopRecognition()
+	failed := func(err error) {
+		// A failed post means the session is already ending.
+		_ = c.post(c.ctx, func() error { return c.recognitionStopped(err) })
+	}
+	stream, err := c.recognizer.Open(ctx)
+	if err != nil {
+		failed(err)
+		return
+	}
+	received := make(chan struct{})
+	go func() {
+		defer close(received)
+		for {
+			transcript, err := stream.Receive(ctx)
+			if err != nil {
+				failed(err)
+				c.stopRecognition()
+				return
+			}
+			if c.post(ctx, func() error { return c.transcribe(transcript) }) != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		<-received
+		if err := stream.Close(); err != nil {
+			log.Printf("close recognition: %v", err)
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case pcm := <-audio:
+			if err := stream.SendAudio(ctx, pcm); err != nil {
+				failed(err)
+				c.stopRecognition()
+				return
+			}
+		}
+	}
+}
+
+func (c *controller) recognitionStopped(cause error) error {
+	if c.recognitionFailed {
+		return nil
+	}
+	c.recognitionFailed = true
+	c.stopRecognition()
+	c.utterance = ""
+	if err := c.answerSpeech(); err != nil {
+		return err
+	}
+	if err := c.send(protocol.Transcript{}); err != nil {
+		return err
+	}
+	return c.fail(protocol.Recognizer, "Speech recognition stopped. Restart the session to use the microphone again.", cause)
+}
+
+func (c *controller) transcribe(transcript provider.Transcript) error {
+	if c.recognitionFailed {
+		return nil
+	}
+	text := strings.TrimSpace(transcript.Stable + transcript.Provisional)
+	// A repeated boundary has nothing between it and the original, whereas a user
+	// repeating themselves is heard again first.
+	if transcript.EndOfTurn && !c.heardSinceTurn && text == c.lastTurnText {
+		return nil
+	}
+	newWords := text != "" && text != c.utterance
+	c.utterance = text
+	if err := c.send(protocol.Transcript{Stable: transcript.Stable, Provisional: transcript.Provisional}); err != nil {
+		return err
+	}
+	if !transcript.EndOfTurn {
+		c.heardSinceTurn = c.heardSinceTurn || text != ""
+		if newWords {
+			return c.confirmSpeech()
+		}
+		return nil
+	}
+	c.utterance = ""
+	if text == "" {
+		return c.answerQuietSpeech()
+	}
+	c.lastTurnText, c.heardSinceTurn = text, false
+	if err := c.submit(text, protocol.Speech); err != nil {
+		return err
+	}
+	return c.answerQuietSpeech()
+}
+
+// confirmSpeech handles newly recognized words. Words that trail the end of
+// detected speech release the pause at once.
+func (c *controller) confirmSpeech() error {
+	if err := c.interrupt(); err != nil {
+		return err
+	}
+	if !c.userSpeaking {
+		return c.answerSpeech()
+	}
+	c.confirmed = true
+	c.interruption.Stop()
+	return nil
+}
+
+// answerQuietSpeech releases the pause at a turn boundary. A boundary may belong
+// to earlier speech than the user's current one, so while the user is speaking
+// only speech.ended releases it.
+func (c *controller) answerQuietSpeech() error {
+	if c.userSpeaking {
+		return nil
+	}
+	return c.answerSpeech()
+}
+
+// interrupt makes every reply so far obsolete as speech. The agent keeps
+// working and the reply text keeps arriving.
+func (c *controller) interrupt() error {
+	for _, reply := range c.replies {
+		reply.muted, reply.unspoken = true, ""
+	}
+	c.phrases = nil
+	if c.speaking != nil {
+		c.speaking.cancel()
+		c.speaking = nil
+	}
+	audible := len(c.unplayed) > 0
+	clear(c.unplayed)
+	if audible {
+		if err := c.send(protocol.PlaybackCancel{ThroughSegment: c.segment}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// answerSpeech releases the browser's pause for every speech.started so far. It
+// follows any playback.cancel, so that obsolete audio is gone before playback
+// continues.
+func (c *controller) answerSpeech() error {
+	c.interruption.Stop()
+	c.confirmed = false
+	for ; c.unanswered > 0; c.unanswered-- {
+		if err := c.send(protocol.PlaybackResume{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *controller) submit(text string, source protocol.Source) error {
+	if err := c.interrupt(); err != nil {
+		return err
+	}
+	c.turn++
+	turn := c.turn
+	if err := c.send(protocol.TurnSubmitted{Turn: turn, Text: text, Source: source}); err != nil {
+		return err
+	}
+	c.replies[turn] = &reply{}
+	previous, dispatched := c.dispatched, make(chan struct{})
+	c.dispatched = dispatched
+	c.start(func() {
+		accepted := sync.OnceFunc(func() { close(dispatched) })
+		defer accepted()
+		select {
+		case <-previous:
+		case <-c.ctx.Done():
+			return
+		}
+		err := c.responder.Respond(c.ctx, text, accepted, func(delta string) error {
+			return c.post(c.ctx, func() error { return c.extendReply(turn, delta) })
+		})
+		// A failed post means the session is already ending.
+		_ = c.post(c.ctx, func() error { return c.endReply(turn, err) })
+	})
+	return nil
+}
+
+func (c *controller) extendReply(turn uint32, delta string) error {
+	if err := c.send(protocol.ReplyDelta{Turn: turn, Text: delta}); err != nil {
+		return err
+	}
+	reply := c.replies[turn]
+	if reply.muted {
+		return nil
+	}
+	var phrases []string
+	phrases, reply.unspoken = splitPhrases(reply.unspoken + delta)
+	c.pause.Reset(c.timing.replyPause)
+	return c.queue(turn, reply, phrases...)
+}
+
+func (c *controller) endReply(turn uint32, err error) error {
+	reply := c.replies[turn]
+	if err := c.queue(turn, reply, reply.unspoken); err != nil {
+		return err
+	}
+	delete(c.replies, turn)
+	if err != nil {
+		message := "The reply failed. Your message may or may not have been acted on, and it was not sent again."
+		if err := c.fail(protocol.Responder, message, err); err != nil {
+			return err
+		}
+	}
+	return c.send(protocol.ReplyEnd{Turn: turn})
+}
+
+func (c *controller) speakPausedSentences() error {
+	for turn, reply := range c.replies {
+		if endsSentence(reply.unspoken) {
+			text := reply.unspoken
+			reply.unspoken = ""
+			if err := c.queue(turn, reply, text); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// queue adds phrases to be spoken. A reply that overflows the queue is spoken up
+// to that point and no further.
+func (c *controller) queue(turn uint32, reply *reply, texts ...string) error {
+	for _, text := range texts {
+		if !speakable(text) {
+			continue
+		}
+		if len(c.phrases) == maximumQueuedPhrases {
+			reply.muted, reply.unspoken = true, ""
+			return c.send(protocol.Failure{Component: protocol.Synthesizer, Message: "The reply is too long to read aloud. The full reply is shown as text."})
+		}
+		c.phrases = append(c.phrases, phrase{turn, strings.TrimSpace(text)})
+	}
+	return nil
+}
+
+func (c *controller) speakNext() {
+	if c.speaking != nil || len(c.phrases) == 0 || len(c.unplayed) >= maximumUnplayedSegments {
+		return
+	}
+	next := c.phrases[0]
+	c.phrases = c.phrases[1:]
+	ctx, cancel := context.WithCancel(c.ctx)
+	job := &synthesis{turn: next.turn, cancel: cancel}
+	c.speaking = job
+	c.start(func() {
+		defer cancel()
+		err := c.synthesizer.Synthesize(ctx, next.text, func(pcm []byte) error {
+			chunk := slices.Clone(pcm)
+			return c.post(ctx, func() error { return c.play(job, next.text, chunk) })
+		})
+		// A failed post means this audio is obsolete.
+		_ = c.post(ctx, func() error { return c.endSegment(job, err) })
+	})
+}
+
+func (c *controller) play(job *synthesis, text string, pcm []byte) error {
+	if c.speaking != job || len(pcm) == 0 {
+		return nil
+	}
+	// A segment is announced only once it has audio, so that the browser never
+	// waits to finish playing an empty one.
+	if job.segment == 0 {
+		c.segment++
+		job.segment = c.segment
+		c.unplayed[job.segment] = true
+		if err := c.send(protocol.SegmentStart{Turn: job.turn, Segment: job.segment, Text: text}); err != nil {
+			return err
+		}
+	}
+	return c.connection.SendAudio(c.ctx, job.segment, pcm)
+}
+
+func (c *controller) endSegment(job *synthesis, err error) error {
+	if c.speaking != job {
+		return nil
+	}
+	c.speaking = nil
+	if job.segment != 0 {
+		if err := c.send(protocol.SegmentEnd{Segment: job.segment}); err != nil {
+			return err
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	// Speaking the rest of a reply with a gap in it would mislead.
+	if reply := c.replies[job.turn]; reply != nil {
+		reply.muted, reply.unspoken = true, ""
+	}
+	c.phrases = slices.DeleteFunc(c.phrases, func(p phrase) bool { return p.turn == job.turn })
+	return c.fail(protocol.Synthesizer, "Speech output failed. The reply is shown as text.", err)
+}
