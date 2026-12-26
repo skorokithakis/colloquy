@@ -1,9 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -142,5 +146,51 @@ func TestSingleSessionRoundTrip(t *testing.T) {
 		if websocket.CloseStatus(err) != websocket.StatusTryAgainLater {
 			t.Fatalf("after release: %v", err)
 		}
+	}
+}
+
+// A browser that closes while the server is writing must not be logged as a
+// failure, although the write's error is what ends the session.
+func TestCloseDuringWriteIsNotAFailure(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	server := start(t, func(ctx context.Context, connection protocol.Connection) error {
+		if err := connection.Send(ctx, protocol.Ready{}); err != nil {
+			return err
+		}
+		if _, err := connection.Receive(ctx); err == nil {
+			t.Error("expected the close")
+		}
+		return errors.New("write failed")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// A session is accepted only once the one before it has been logged.
+	accepted := func() *websocket.Conn {
+		t.Helper()
+		for {
+			socket, _, err := dial(ctx, server, server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { socket.CloseNow() })
+			_, _, err = socket.Read(ctx)
+			if err == nil {
+				return socket
+			}
+			if websocket.CloseStatus(err) != websocket.StatusTryAgainLater {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := accepted().Close(websocket.StatusNormalClosure, ""); err != nil {
+		t.Fatal(err)
+	}
+	accepted()
+	log.SetOutput(os.Stderr)
+	// Sessions left over from earlier tests may log here too.
+	if strings.Contains(logged.String(), "write failed") {
+		t.Errorf("logged %q", logged.String())
 	}
 }

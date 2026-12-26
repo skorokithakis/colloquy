@@ -56,6 +56,11 @@ export class Playback {
     if (entry) entry.ended = true;
   }
 
+  /** Whether some of the audio received so far has not been played. */
+  get unplayed() {
+    return this.#queuedUntil > this.#context.currentTime;
+  }
+
   pause() {
     this.#pauses++;
     void this.#context.suspend();

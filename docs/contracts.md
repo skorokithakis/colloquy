@@ -116,6 +116,7 @@ nonempty text. Stable text alone is not a finished turn.
 | Browser client | `web/static/` |
 | Soniox adapters | `internal/soniox/` |
 | Stavrobot client | `internal/stavrobot/` |
+| Demo responder | `internal/demo/` |
 | Turn controller | `internal/session/` |
 | Integration | `main.go`, `README.md` |
 

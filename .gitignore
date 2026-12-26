@@ -1,2 +1,4 @@
 /colloquy
 .tickets/
+checks/cache/
+checks/output/

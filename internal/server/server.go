@@ -98,7 +98,13 @@ func serve(parent context.Context, socket *websocket.Conn, session SessionFunc) 
 		}
 	}()
 
-	err := session(ctx, connection{socket})
+	peer := &connection{socket: socket}
+	err := session(ctx, peer)
+	// A write that is under way while the browser closes fails with an error
+	// that lacks the close status, which only the read reports.
+	if err != nil && websocket.CloseStatus(peer.readError) != -1 {
+		err = peer.readError
+	}
 	switch status := websocket.CloseStatus(err); {
 	case err == nil:
 		socket.Close(websocket.StatusNormalClosure, "")
@@ -109,11 +115,16 @@ func serve(parent context.Context, socket *websocket.Conn, session SessionFunc) 
 	}
 }
 
-type connection struct{ socket *websocket.Conn }
+type connection struct {
+	socket *websocket.Conn
+	// readError may be read once the session has returned.
+	readError error
+}
 
-func (c connection) Receive(ctx context.Context) (protocol.ClientMessage, error) {
+func (c *connection) Receive(ctx context.Context) (protocol.ClientMessage, error) {
 	kind, frame, err := c.socket.Read(ctx)
 	if err != nil {
+		c.readError = err
 		return nil, err
 	}
 	if kind == websocket.MessageBinary {
@@ -125,7 +136,7 @@ func (c connection) Receive(ctx context.Context) (protocol.ClientMessage, error)
 	return protocol.DecodeClient(frame)
 }
 
-func (c connection) Send(ctx context.Context, message protocol.ServerMessage) error {
+func (c *connection) Send(ctx context.Context, message protocol.ServerMessage) error {
 	frame, err := protocol.EncodeServer(message)
 	if err != nil {
 		return err
@@ -133,6 +144,6 @@ func (c connection) Send(ctx context.Context, message protocol.ServerMessage) er
 	return c.socket.Write(ctx, websocket.MessageText, frame)
 }
 
-func (c connection) SendAudio(ctx context.Context, segment uint32, pcm []byte) error {
+func (c *connection) SendAudio(ctx context.Context, segment uint32, pcm []byte) error {
 	return c.socket.Write(ctx, websocket.MessageBinary, protocol.EncodeAudio(segment, pcm))
 }

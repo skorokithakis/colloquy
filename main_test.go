@@ -114,6 +114,18 @@ func (s *simulation) respond(writer http.ResponseWriter, request *http.Request) 
 
 func startApplication(t *testing.T) (*simulation, string) {
 	t.Helper()
+	return startApplicationWith(t, func(stavrobotURL string) (config.Config, error) {
+		return config.Config{
+			SonioxAPIKey:    "key",
+			SonioxVoice:     "voice",
+			StavrobotURL:    stavrobotURL,
+			StavrobotAPIKey: "key",
+		}, nil
+	})
+}
+
+func startApplicationWith(t *testing.T, configure func(stavrobotURL string) (config.Config, error)) (*simulation, string) {
+	t.Helper()
 	s := &simulation{make(chan string), make(chan string, 20), make(chan string, 20)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/recognize", s.recognize)
@@ -122,12 +134,11 @@ func startApplication(t *testing.T) (*simulation, string) {
 	substitutes := httptest.NewServer(mux)
 	t.Cleanup(substitutes.Close)
 
-	services, err := newProviders(config.Config{
-		SonioxAPIKey:    "key",
-		SonioxVoice:     "voice",
-		StavrobotURL:    substitutes.URL + "/v1",
-		StavrobotAPIKey: "key",
-	})
+	settings, err := configure(substitutes.URL + "/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	services, err := newProviders(settings)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,6 +303,31 @@ func TestTypedSpokenAndCorrectedTurns(t *testing.T) {
 	}
 	if len(s.messages) != 0 {
 		t.Error("a message was sent twice")
+	}
+}
+
+func TestDemoModeNeverCallsStavrobot(t *testing.T) {
+	s, origin := startApplicationWith(t, func(stavrobotURL string) (config.Config, error) {
+		t.Setenv("SONIOX_API_KEY", "key")
+		t.Setenv("SONIOX_VOICE", "voice")
+		t.Setenv("SONIOX_REGION", "")
+		t.Setenv("COLLOQUY_ADDRESS", "")
+		t.Setenv("COLLOQUY_ORIGIN", "")
+		t.Setenv("STAVROBOT_URL", stavrobotURL)
+		t.Setenv("STAVROBOT_API_KEY", "key")
+		return loadSettings([]string{"--demo"})
+	})
+	b := connect(t, origin)
+
+	b.typeText("hello")
+	var reply strings.Builder
+	for reply.String() != "You said: hello" {
+		reply.WriteString(b.await("reply.delta").Data.Text)
+	}
+	b.await("reply.end")
+	b.await("segment.start")
+	if len(s.messages) != 0 {
+		t.Error("Stavrobot was called in demo mode")
 	}
 }
 

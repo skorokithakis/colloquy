@@ -65,7 +65,7 @@ func TestRecognitionSeparatesStableTextFromTurnEnd(t *testing.T) {
 		`{"tokens":[{"text":"<end>","is_final":true}]}`,
 		`{"tokens":[],"error_code":503,"error_type":"service_unavailable","error_message":"private words"}`,
 	)
-	recognizer, err := NewRecognizer("key")
+	recognizer, err := NewRecognizer("key", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestRecognitionSeparatesStableTextFromTurnEnd(t *testing.T) {
 	}
 	defer stream.Close()
 
-	want := `{"model":"stt-rt-v6","audio_format":"pcm_s16le","sample_rate":16000,"num_channels":1,"language_hints":["en","el"],"enable_endpoint_detection":true}`
+	want := `{"model":"stt-rt-v6","audio_format":"pcm_s16le","sample_rate":16000,"num_channels":1,"language_hints":["en","el"],"enable_endpoint_detection":true,"endpoint_sensitivity":-0.3}`
 	if got := <-received; got != want {
 		t.Errorf("configuration = %s", got)
 	}
@@ -107,7 +107,7 @@ func TestRecognitionSeparatesStableTextFromTurnEnd(t *testing.T) {
 
 func synthesizer(t *testing.T, url string) *Synthesizer {
 	t.Helper()
-	synthesizer, err := NewSynthesizer("key", "Adrian")
+	synthesizer, err := NewSynthesizer("key", "Adrian", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,5 +173,26 @@ func TestSynthesisCancellation(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("error = %v", err)
+	}
+}
+
+func TestRegionSelectsTheHost(t *testing.T) {
+	for region, host := range map[string]string{"": ".soniox.com", "eu": ".eu.soniox.com"} {
+		recognizer, err := NewRecognizer("key", region)
+		if err != nil {
+			t.Fatal(err)
+		}
+		synthesizer, err := NewSynthesizer("key", "Adrian", region)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recognizer.URL != "wss://stt-rt"+host+"/transcribe-websocket" || synthesizer.URL != "wss://tts-rt"+host+"/tts-websocket" {
+			t.Errorf("region %q: %s, %s", region, recognizer.URL, synthesizer.URL)
+		}
+	}
+	for _, region := range []string{"us", "EU", "evil.example/"} {
+		if _, err := NewRecognizer("key", region); err == nil {
+			t.Errorf("region %q was accepted", region)
+		}
 	}
 }

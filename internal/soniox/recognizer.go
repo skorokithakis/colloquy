@@ -14,7 +14,6 @@ import (
 )
 
 const (
-	recognitionURL   = "wss://stt-rt.soniox.com/transcribe-websocket"
 	recognitionModel = "stt-rt-v6"
 	// The token Soniox sends when endpoint detection finds the end of a turn.
 	endToken = "<end>"
@@ -22,6 +21,10 @@ const (
 	// Pings also keep the stream open while the microphone is off.
 	pingInterval   = 5 * time.Second
 	receiveTimeout = 4 * pingInterval
+	// From -1 to 1. At the default of 0 Soniox sometimes ends a turn at a short
+	// pause in the middle of an unfinished sentence. See
+	// https://soniox.com/docs/stt/rt/endpoint-detection
+	endpointSensitivity = -0.3
 )
 
 // Recognizer transcribes English and Greek speech.
@@ -33,12 +36,17 @@ type Recognizer struct {
 
 var _ provider.Recognizer = (*Recognizer)(nil)
 
-// NewRecognizer returns a recognizer that authenticates with apiKey.
-func NewRecognizer(apiKey config.Secret) (*Recognizer, error) {
+// NewRecognizer returns a recognizer that authenticates with apiKey, which must
+// belong to a project in region (empty for the US).
+func NewRecognizer(apiKey config.Secret, region string) (*Recognizer, error) {
 	if apiKey == "" {
 		return nil, errors.New("SONIOX_API_KEY is required")
 	}
-	return &Recognizer{apiKey: apiKey, URL: recognitionURL}, nil
+	url, err := endpoint("stt-rt", region, "transcribe-websocket")
+	if err != nil {
+		return nil, err
+	}
+	return &Recognizer{apiKey: apiKey, URL: url}, nil
 }
 
 type recognitionConfig struct {
@@ -48,6 +56,7 @@ type recognitionConfig struct {
 	Channels                int      `json:"num_channels"`
 	LanguageHints           []string `json:"language_hints"`
 	EnableEndpointDetection bool     `json:"enable_endpoint_detection"`
+	EndpointSensitivity     float64  `json:"endpoint_sensitivity"`
 }
 
 // Open starts a recognition stream. Soniox reports a rejected key or
@@ -65,6 +74,7 @@ func (r *Recognizer) Open(ctx context.Context) (provider.RecognitionStream, erro
 		Channels:                1,
 		LanguageHints:           []string{"en", "el"},
 		EnableEndpointDetection: true,
+		EndpointSensitivity:     endpointSensitivity,
 	}); err != nil {
 		socket.CloseNow()
 		return nil, err

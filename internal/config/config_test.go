@@ -21,7 +21,7 @@ func TestLoadOrigin(t *testing.T) {
 	for _, test := range cases {
 		t.Setenv("COLLOQUY_ADDRESS", test.address)
 		t.Setenv("COLLOQUY_ORIGIN", test.origin)
-		config, err := Load()
+		config, err := Load(false)
 		if config.Origin != test.want || (err == nil) != (test.want != "") {
 			t.Errorf("Load(%q, %q) = %q, %v", test.address, test.origin, config.Origin, err)
 		}

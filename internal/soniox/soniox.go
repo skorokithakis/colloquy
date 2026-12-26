@@ -22,6 +22,19 @@ import (
 // Soniox audio messages are larger than the library's 32 KiB default limit.
 const maximumMessageBytes = 4 << 20
 
+// endpoint returns the WebSocket URL of a Soniox service. Only known regions are
+// accepted, so that a setting cannot send the key to another host. See
+// https://soniox.com/docs/data-residency
+func endpoint(service, region, path string) (string, error) {
+	switch region {
+	case "":
+		return "wss://" + service + ".soniox.com/" + path, nil
+	case "eu", "jp", "in":
+		return "wss://" + service + "." + region + ".soniox.com/" + path, nil
+	}
+	return "", errors.New("SONIOX_REGION must be eu, jp, in or empty for the US")
+}
+
 // providerError is the error part of a Soniox response. Only the number is
 // decoded, because errors are logged and Soniox's text may quote the request.
 type providerError struct {

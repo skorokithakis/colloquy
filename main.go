@@ -4,6 +4,8 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -13,6 +15,8 @@ import (
 	"time"
 
 	"colloquy/internal/config"
+	"colloquy/internal/demo"
+	"colloquy/internal/provider"
 	"colloquy/internal/server"
 	"colloquy/internal/session"
 	"colloquy/internal/soniox"
@@ -26,8 +30,23 @@ func main() {
 	}
 }
 
+func loadSettings(arguments []string) (config.Config, error) {
+	flags := flag.NewFlagSet("colloquy", flag.ContinueOnError)
+	demoMode := flags.Bool("demo", false, "answer with a local demo responder instead of Stavrobot")
+	if err := flags.Parse(arguments); err != nil {
+		return config.Config{}, err
+	}
+	if flags.NArg() > 0 {
+		return config.Config{}, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	}
+	return config.Load(*demoMode)
+}
+
 func run() error {
-	settings, err := config.Load()
+	settings, err := loadSettings(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -54,6 +73,9 @@ func run() error {
 		stopped <- httpServer.Shutdown(context.Background())
 	}()
 
+	if settings.Demo {
+		log.Print("demo mode: replies come from a local responder, not Stavrobot")
+	}
 	log.Printf("open %s", settings.Origin)
 	if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -64,21 +86,24 @@ func run() error {
 type providers struct {
 	recognizer  *soniox.Recognizer
 	synthesizer *soniox.Synthesizer
-	responder   *stavrobot.Client
+	responder   provider.Responder
 }
 
 func newProviders(settings config.Config) (providers, error) {
-	recognizer, err := soniox.NewRecognizer(settings.SonioxAPIKey)
+	recognizer, err := soniox.NewRecognizer(settings.SonioxAPIKey, settings.SonioxRegion)
 	if err != nil {
 		return providers{}, err
 	}
-	synthesizer, err := soniox.NewSynthesizer(settings.SonioxAPIKey, settings.SonioxVoice)
+	synthesizer, err := soniox.NewSynthesizer(settings.SonioxAPIKey, settings.SonioxVoice, settings.SonioxRegion)
 	if err != nil {
 		return providers{}, err
 	}
-	responder, err := stavrobot.New(settings.StavrobotURL, settings.StavrobotAPIKey, settings.StavrobotModel)
-	if err != nil {
-		return providers{}, err
+	var responder provider.Responder = demo.New()
+	if !settings.Demo {
+		responder, err = stavrobot.New(settings.StavrobotURL, settings.StavrobotAPIKey, settings.StavrobotModel)
+		if err != nil {
+			return providers{}, err
+		}
 	}
 	return providers{recognizer, synthesizer, responder}, nil
 }

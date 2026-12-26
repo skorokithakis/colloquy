@@ -35,22 +35,32 @@ type Config struct {
 
 	SonioxAPIKey Secret
 	SonioxVoice  string
+	// SonioxRegion is empty for the US.
+	SonioxRegion string
 
+	// Demo replaces the assistant with a local responder. The Stavrobot
+	// settings are then left empty.
+	Demo            bool
 	StavrobotURL    string
 	StavrobotAPIKey Secret
 	StavrobotModel  string
 }
 
-// Load reads the settings from the environment.
-func Load() (Config, error) {
+// Load reads the settings from the environment. With demo, it does not read the
+// Stavrobot variables.
+func Load(demo bool) (Config, error) {
 	config := Config{
-		Address:         os.Getenv("COLLOQUY_ADDRESS"),
-		Origin:          os.Getenv("COLLOQUY_ORIGIN"),
-		SonioxAPIKey:    Secret(os.Getenv("SONIOX_API_KEY")),
-		SonioxVoice:     os.Getenv("SONIOX_VOICE"),
-		StavrobotURL:    os.Getenv("STAVROBOT_URL"),
-		StavrobotAPIKey: Secret(os.Getenv("STAVROBOT_API_KEY")),
-		StavrobotModel:  os.Getenv("STAVROBOT_MODEL"),
+		Address:      os.Getenv("COLLOQUY_ADDRESS"),
+		Origin:       os.Getenv("COLLOQUY_ORIGIN"),
+		SonioxAPIKey: Secret(os.Getenv("SONIOX_API_KEY")),
+		SonioxVoice:  os.Getenv("SONIOX_VOICE"),
+		SonioxRegion: os.Getenv("SONIOX_REGION"),
+		Demo:         demo,
+	}
+	if !demo {
+		config.StavrobotURL = os.Getenv("STAVROBOT_URL")
+		config.StavrobotAPIKey = Secret(os.Getenv("STAVROBOT_API_KEY"))
+		config.StavrobotModel = os.Getenv("STAVROBOT_MODEL")
 	}
 	if config.Address == "" {
 		config.Address = defaultAddress

@@ -23,6 +23,7 @@ const COMPONENTS = {
   responder: "Assistant",
   session: "Session",
 };
+const NORMAL_CLOSURE = 1000;
 const TRY_AGAIN_LATER = 1013;
 
 /**
@@ -113,8 +114,8 @@ class Session {
   #turns = new Map();
   /** @type {Map<number, number>} Segment identifier to turn identifier. */
   #segmentTurns = new Map();
-  /** @type {number | null} */
-  #speechEnded = null;
+  /** @type {number | null} When speech was last heard and not yet submitted as a turn. */
+  #lastSpeech = null;
   /** @type {number | null} */
   #interrupted = null;
   #onClosed;
@@ -141,7 +142,7 @@ class Session {
 
   stop() {
     this.#abort.abort();
-    this.#socket.close();
+    this.#socket.close(NORMAL_CLOSURE);
     this.#playback.close();
     setInputEnabled(false);
     showTranscript("", "");
@@ -193,16 +194,16 @@ class Session {
   /** @param {ArrayBuffer} frame */
   #hear(frame) {
     const change = this.#detector.process(new Int16Array(frame));
+    if (this.#detector.speaking && this.#detector.loud) this.#lastSpeech = performance.now();
     if (change === "started") {
+      if (this.#playback.unplayed) this.#interrupted = performance.now();
       this.#playback.pause();
       this.#send("speech.started");
-      this.#interrupted = performance.now();
       view.microphone.textContent = "Hearing speech";
     }
     if (this.#socket.readyState === WebSocket.OPEN) this.#socket.send(frame);
     if (change === "ended") {
       this.#send("speech.ended");
-      this.#speechEnded = performance.now();
       view.microphone.textContent = "Listening";
     }
   }
@@ -277,8 +278,8 @@ class Session {
     this.#turns.set(turn, {submitted: performance.now(), element, reply: null, heardText: false, heardAudio: false});
     if (source !== "speech") return;
     showTranscript("", "");
-    if (this.#speechEnded !== null) showElapsed(view.timing.turn, this.#speechEnded);
-    this.#speechEnded = null;
+    if (this.#lastSpeech !== null) showElapsed(view.timing.turn, this.#lastSpeech);
+    this.#lastSpeech = null;
   }
 
   /** @param {number} identifier */

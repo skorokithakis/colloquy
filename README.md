@@ -6,7 +6,8 @@ all provider credentials; the browser only talks to the server.
 ## Setup
 
 Go 1.24 or later is the only tool needed to build. To run you also need a Soniox
-API key and a reachable Stavrobot with its API key.
+API key and, except in [demo mode](#demo-mode), a reachable Stavrobot with its
+API key.
 
 Set the variables below in the server's environment, from a secret store or a
 file only you can read. Keep keys out of the repository, the command line and the
@@ -17,6 +18,23 @@ browser. Then:
 
 Open the address it logs. The page is embedded in the executable.
 
+## Demo mode
+
+`./colloquy --demo` replaces only the assistant with a local responder. Soniox is
+still real, so audio and text go there as usual. The `STAVROBOT_*` variables are
+ignored.
+
+The reply depends on what you say or type, in Greek if the message is mainly
+Greek and in English otherwise:
+
+| Message | Reply |
+|---|---|
+| Contains the word `story` or `ιστορία` | A story of over a minute when spoken, streamed for about 45 seconds. |
+| Contains the word `fail` or `αποτυχία` | Some text, then an error. |
+| Anything else | The message repeated back. |
+
+Case and punctuation do not matter. Replies arrive one word every 150 ms.
+
 ## Configuration
 
 All settings are environment variables, read by the server only. The server does
@@ -24,10 +42,11 @@ not start without the required ones.
 
 | Variable | Meaning |
 |---|---|
-| `SONIOX_API_KEY` | Required. Key for a Soniox project in the US region. |
+| `SONIOX_API_KEY` | Required. Key for a Soniox project in the region set by `SONIOX_REGION`. |
 | `SONIOX_VOICE` | Required. A Soniox voice name or cloned voice identifier. |
-| `STAVROBOT_URL` | Required. Base URL of Stavrobot's OpenAI-compatible API, **including `/v1`**. Use HTTPS unless it is on the same machine. |
-| `STAVROBOT_API_KEY` | Required. Stavrobot credential. |
+| `SONIOX_REGION` | Optional. [Region](https://soniox.com/docs/data-residency) of the Soniox project: `eu`, `jp` or `in`. Empty means US. |
+| `STAVROBOT_URL` | Required except in demo mode. Base URL of Stavrobot's OpenAI-compatible API, **including `/v1`**. Use HTTPS unless it is on the same machine. |
+| `STAVROBOT_API_KEY` | Required except in demo mode. Stavrobot credential. |
 | `STAVROBOT_MODEL` | Optional. Model name to request. |
 | `COLLOQUY_ADDRESS` | Listen address. Default `127.0.0.1:8737`. |
 | `COLLOQUY_ORIGIN` | The one origin browsers may use. Default `http://` plus the address. Required if the address is not loopback. |
@@ -57,9 +76,9 @@ submitted.
 
 | Data | Sent to |
 |---|---|
-| Microphone audio, continuously while the microphone is on, silence included | Soniox speech-to-text, US cloud |
-| Text of each spoken phrase of a reply | Soniox text-to-speech, US cloud |
-| Typed messages and finished spoken turns | Your Stavrobot, and whatever model and tool providers it uses |
+| Microphone audio, continuously while the microphone is on, silence included | Soniox speech-to-text, in your project's region |
+| Text of each spoken phrase of a reply | Soniox text-to-speech, in your project's region |
+| Typed messages and finished spoken turns | Your Stavrobot, and whatever model and tool providers it uses (nowhere in demo mode) |
 
 Colloquy stores no audio or conversation. Server logs record that a provider
 failed, with a status number where there is one, but none of the provider's text.
@@ -87,6 +106,9 @@ And in speech:
 
 - A very long reply is read aloud only in part. All of it is shown.
 - Recognition is hinted for English and Greek.
+- A short pause can end your turn, especially after words that already make a
+  whole sentence, but sometimes in the middle of one. What follows is a new turn
+  and stops the speech of the reply to the first.
 - Each spoken phrase is synthesized in one language, chosen by whether Greek or
   Latin letters prevail. Words in the other language may be mispronounced, as
   may Greek written in Latin letters.
@@ -104,20 +126,37 @@ page's JavaScript. The shared contracts are in
 
 ## Live checks
 
-Not covered by the tests. Run them with real keys, a headset and a harmless
-Stavrobot request:
+`checks/browser.py` builds and starts the server in demo mode and drives the page
+in Chromium, with synthetic speech as the microphone and real Soniox. Every run
+is billed. It needs [uv](https://docs.astral.sh/uv/), Go, and `SONIOX_API_KEY`,
+`SONIOX_VOICE` (not `Daniel`, which is the simulated speaker) and
+`SONIOX_REGION` (may be empty) in the environment. Install the browser once:
 
-1. Allow the microphone. Check the browser console shows no content security
-   policy or audio worklet errors. Repeat in each browser you use.
-2. Type a message, then speak one. Each appears once and gets a spoken reply.
-3. Speak English, then Greek, then a sentence mixing both. Judge the transcript,
-   the voice and the pronunciation.
-4. Interrupt a long reply with a correction. Audio stops at once and does not
-   return; note how Stavrobot handles the queued correction.
-5. Cough or tap the microphone during a reply. It resumes where it paused.
-6. Type while speaking during a reply. Nothing plays over you.
-7. Refuse the permission, and separately unplug the headset. Typing still works.
-8. Press Stop during a reply. Audio ends and the browser's recording indicator
-   turns off.
-9. Stop Stavrobot, then use a wrong Soniox key. A short error appears, with no
-   provider details.
+    uv run --with playwright==1.59.0 playwright install chromium
+
+Then run all scenarios, some by name, or list them:
+
+    checks/browser.py
+    checks/browser.py english noise
+    checks/browser.py --list
+
+It covers typed turns; spoken English, Greek and mixed turns; pauses inside a
+sentence; interrupting a long reply; short noise during a reply; a failing
+assistant; a rejected Soniox key; Stop during a reply; starting again after Stop;
+release of the microphone and audio; the timing panel; console errors and content
+security policy violations. It prints the delays it measured and leaves
+screenshots, traces and server logs in `checks/output`.
+
+A person still has to check, with real keys:
+
+1. Speak to it through a real microphone and headset, in a room with ordinary
+   noise. Cough and tap the microphone during a reply.
+2. Judge how the voice sounds and pronounces English, Greek and a mixture.
+3. Refuse the microphone permission, and separately unplug the headset during a
+   session. Typing still works.
+4. Repeat in each other browser you use, watching its console.
+5. Play replies through speakers, to see whether the echo makes the assistant
+   interrupt itself.
+6. Check that the browser's recording indicator turns off after Stop.
+7. Against a real Stavrobot: interrupt a long reply with a correction and note
+   how it handles the queued message, then stop it and check the error shown.

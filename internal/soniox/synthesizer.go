@@ -13,7 +13,6 @@ import (
 )
 
 const (
-	synthesisURL     = "wss://tts-rt.soniox.com/tts-websocket"
 	synthesisModel   = "tts-rt-v2"
 	synthesisTimeout = 20 * time.Second
 	// Each phrase has its own connection, so one identifier is enough.
@@ -32,15 +31,20 @@ type Synthesizer struct {
 var _ provider.Synthesizer = (*Synthesizer)(nil)
 
 // NewSynthesizer returns a synthesizer that authenticates with apiKey and
-// speaks with voice, a built-in voice name or a cloned voice identifier.
-func NewSynthesizer(apiKey config.Secret, voice string) (*Synthesizer, error) {
+// speaks with voice, a built-in voice name or a cloned voice identifier. The key
+// must belong to a project in region (empty for the US).
+func NewSynthesizer(apiKey config.Secret, voice, region string) (*Synthesizer, error) {
 	if apiKey == "" {
 		return nil, errors.New("SONIOX_API_KEY is required")
 	}
 	if voice == "" {
 		return nil, errors.New("SONIOX_VOICE is required")
 	}
-	return &Synthesizer{apiKey: apiKey, voice: voice, URL: synthesisURL}, nil
+	url, err := endpoint("tts-rt", region, "tts-websocket")
+	if err != nil {
+		return nil, err
+	}
+	return &Synthesizer{apiKey: apiKey, voice: voice, URL: url}, nil
 }
 
 type synthesisConfig struct {
