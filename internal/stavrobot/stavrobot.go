@@ -24,8 +24,9 @@ import (
 // bufio.Scanner default allows.
 const maximumLineBytes = 1024 * 1024
 
-// Later messages wait for this one's response headers. The limit ends there, so
-// a reply that is already streaming may take as long as it needs.
+// Waiting for response headers is bounded, so a stalled request fails instead
+// of holding the assistant queue forever. A reply that is already streaming may
+// take as long as it needs.
 const responseHeaderTimeout = 30 * time.Second
 
 var _ provider.Responder = (*Client)(nil)
@@ -79,7 +80,7 @@ type completionRequest struct {
 // Respond implements provider.Responder. Stavrobot keeps the conversation
 // history, so only the new message is sent. Errors omit everything the server
 // wrote, because they are logged.
-func (c *Client) Respond(ctx context.Context, text string, accepted func(), emit func(text string) error) error {
+func (c *Client) Respond(ctx context.Context, text string, emit func(text string) error) error {
 	body, err := json.Marshal(completionRequest{
 		Model:    c.model,
 		Messages: []message{{Role: "user", Content: text}},
@@ -109,7 +110,6 @@ func (c *Client) Respond(ctx context.Context, text string, accepted func(), emit
 		return errors.New("send message to Stavrobot: request failed")
 	}
 	defer response.Body.Close()
-	accepted()
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("Stavrobot answered with status %d", response.StatusCode)
 	}

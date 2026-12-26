@@ -13,7 +13,8 @@ starting opens it and stopping closes it. A second connection is closed with cod
 1013 while a session is active. There is no reconnection or resumption.
 
 The server sends `session.ready` when input may be sent. The browser streams no
-microphone audio before that. Typed input works without a microphone.
+microphone audio before that. Typed input works without a microphone. Stopping
+closes the session and discards held speech and queued assistant requests.
 
 ## Frames
 
@@ -90,22 +91,58 @@ its partial audio plays out.
 A turn is submitted only for typed input or a recognizer `EndOfTurn` with
 nonempty text. Stable text alone is not a finished turn.
 
+A finalized spoken turn is held for the configured turn grace: default 800 ms,
+zero disables the hold, and negative, non-numeric or overflowing
+`COLLOQUY_TURN_GRACE_MS` values stop the server from starting. The hold starts
+when the recognizer reports the endpoint, after audio stops, and the held text
+stays visible in `transcript`. Each further endpoint merges its text into the
+same turn and restarts the hold; a repeated identical endpoint with no new speech
+is ignored. Local speech detected during the hold marks a continuation and
+prevents submission. Multiple local restarts are tracked separately from
+recognized partial text, so each endpoint or withdrawn partial resolves only its
+own continuation and a later restart stays active through a merge. Local speech
+that restarts before the first endpoint also marks a continuation, so that
+endpoint is held until the continuation resolves; an ordinary first utterance
+whose local speech has only gone quiet still takes the normal grace. When
+recognition catches up, the continuation joins the held turn and its endpoint
+restarts the hold, even if recognition arrives after the original grace. Grace
+is measured from the endpoint. The timeout for possible continuation, the
+speech limit while local speech continues or the quiet grace after it ends, runs
+alongside the grace instead of after it. If no continuation is recognized, the
+turn submits once both the endpoint grace and that timeout have expired, with no
+extra grace after the timeout. Resolving an earlier continuation keeps the
+latest local fallback deadline, and an already expired fallback resolves
+remaining restarts so held speech submits instead of stranding. Withdrawn
+partial text, an empty endpoint and a local false alarm cannot strand held text.
+Playback resume timers never affect the hold while a continuation is active.
+
+Typed input submits any held finalized speech as a speech turn first, then the
+typed turn. A recognition failure also submits held finalized speech before
+clearing the transcript and reporting the error. Ending the session discards
+held speech.
+
 ## Cancellation and errors
 
 - `Synthesize` is cancelled through its context when its audio becomes obsolete.
 - `Respond` is not cancelled by an interruption, because the agent may be running
   tools. Cancel it only when the session ends. Never repeat a submission.
-- Submissions reach the agent in order. The next one is sent once the previous
-  `Respond` has called `accepted` (for Stavrobot, on response headers) or
-  returned; it does not wait for generation to finish. A responder must bound
-  that wait (Stavrobot: 30 seconds for headers) without limiting a running
+- Only one `Respond` is active per session, in demo mode as well as with
+  Stavrobot. Later submissions stay in a local ordered queue until the active
+  `Respond` returns, whether it completed or failed. The queue has no fixed length
+  or timeout; a reply that keeps streaming holds later requests until it ends or
+  the session stops. Interruption stops audio and mutes queued replies too, while
+  their reply text still arrives. Stopping the session drops queued requests; a
+  request already sent may still have been acted on. A responder must bound its
+  wait for response headers (Stavrobot: 30 seconds) without limiting a running
   reply.
 - At most 32 phrases wait to be spoken. A reply that overflows is spoken up to
   that point, an `error` says so, and its full text is still delivered.
-- After a `recognizer` error the browser releases the microphone. Typing works.
+- After a `recognizer` error, held finalized speech is submitted, the transcript
+  clears and the browser releases the microphone. Typing works.
 - Errors from adapters are logged, so they must not quote the provider's text.
 - When the session context ends or `Receive` fails, close the recognition stream,
-  stop all work and return.
+  cancel the active `Respond` and synthesis, drop queued requests and held
+  speech, stop all work and return.
 - `Failure.message` is written by the server for the user. Do not forward raw
   provider errors, and never log credentials or audio.
 

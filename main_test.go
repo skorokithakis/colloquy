@@ -148,7 +148,7 @@ func startApplicationWith(t *testing.T, configure func(stavrobotURL string) (con
 
 	application := httptest.NewUnstartedServer(nil)
 	origin := "http://" + application.Listener.Addr().String()
-	application.Config.Handler, err = newHandler(origin, services)
+	application.Config.Handler, err = newHandler(origin, services, settings.TurnGrace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,18 +358,29 @@ func TestProviderFailures(t *testing.T) {
 	}
 }
 
-func TestSubmitsWhileEarlierReplyStreams(t *testing.T) {
+func TestSerializesAssistantRequests(t *testing.T) {
 	s, origin := startApplication(t)
 	b := connect(t, origin)
 	b.typeText("keep talking")
-	b.await("reply.delta")
-	b.typeText("meanwhile")
-	for b.await("reply.end").Data.Turn != 2 {
+	for b.await("turn.submitted").Data.Turn != 1 {
 	}
-	for _, want := range []string{"keep talking", "meanwhile"} {
-		if got := receive(t, s.messages); got != want {
-			t.Errorf("Stavrobot received %q, want %q", got, want)
-		}
+	b.await("reply.delta")
+	if got := receive(t, s.messages); got != "keep talking" {
+		t.Fatalf("Stavrobot received %q", got)
+	}
+	b.typeText("meanwhile")
+	for b.await("turn.submitted").Data.Turn != 2 {
+	}
+	select {
+	case got := <-s.messages:
+		t.Fatalf("Stavrobot received %q before the previous reply finished", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+	b.socket.Close(websocket.StatusNormalClosure, "")
+	select {
+	case got := <-s.messages:
+		t.Fatalf("Stavrobot received queued message %q after disconnect", got)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -414,5 +425,28 @@ func awaitFreeSlot(t *testing.T, origin string) {
 			t.Fatal(err)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSerializesAfterResponderFailure(t *testing.T) {
+	s, origin := startApplication(t)
+	b := connect(t, origin)
+	b.typeText("fail reply")
+	b.typeText("after failure")
+	if got := b.await("error").Data.Component; got != "responder" {
+		t.Fatalf("component = %q", got)
+	}
+	for b.await("reply.end").Data.Turn != 1 {
+	}
+	b.await("reply.delta")
+	for b.await("reply.end").Data.Turn != 2 {
+	}
+	for _, want := range []string{"fail reply", "after failure"} {
+		if got := receive(t, s.messages); got != want {
+			t.Errorf("Stavrobot received %q, want %q", got, want)
+		}
+	}
+	if len(s.messages) != 0 {
+		t.Error("a message was sent twice")
 	}
 }

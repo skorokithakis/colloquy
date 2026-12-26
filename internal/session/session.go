@@ -36,43 +36,48 @@ type timing struct {
 	// replyPause is how long the reply may stall before a sentence at the end of
 	// the buffer is spoken, for example while the agent runs a tool.
 	replyPause time.Duration
+	// turnGrace is how long finalized speech waits for the user to resume before
+	// it is submitted. Zero disables the wait.
+	turnGrace time.Duration
 }
 
-var defaultTiming = timing{quietGrace: time.Second, speechLimit: 5 * time.Second, replyPause: 500 * time.Millisecond}
+var defaultTiming = timing{
+	quietGrace:  time.Second,
+	speechLimit: 5 * time.Second,
+	replyPause:  500 * time.Millisecond,
+	turnGrace:   800 * time.Millisecond,
+}
 
 // New returns the function that runs one session with these providers. It
 // satisfies server.SessionFunc.
-func New(recognizer provider.Recognizer, synthesizer provider.Synthesizer, responder provider.Responder) func(context.Context, protocol.Connection) error {
-	return newSessionFunc(recognizer, synthesizer, responder, defaultTiming)
+func New(recognizer provider.Recognizer, synthesizer provider.Synthesizer, responder provider.Responder, turnGrace time.Duration) func(context.Context, protocol.Connection) error {
+	timing := defaultTiming
+	timing.turnGrace = turnGrace
+	return newSessionFunc(recognizer, synthesizer, responder, timing)
 }
 
 func newSessionFunc(recognizer provider.Recognizer, synthesizer provider.Synthesizer, responder provider.Responder, timing timing) func(context.Context, protocol.Connection) error {
 	return func(ctx context.Context, connection protocol.Connection) error {
 		ctx, cancel := context.WithCancel(ctx)
 		c := &controller{
-			ctx:          ctx,
-			connection:   connection,
-			recognizer:   recognizer,
-			synthesizer:  synthesizer,
-			responder:    responder,
-			timing:       timing,
-			events:       make(chan event),
-			dispatched:   closed(),
-			replies:      map[uint32]*reply{},
-			unplayed:     map[uint32]bool{},
-			interruption: stoppedTimer(),
-			pause:        stoppedTimer(),
+			ctx:               ctx,
+			connection:        connection,
+			recognizer:        recognizer,
+			synthesizer:       synthesizer,
+			responder:         responder,
+			timing:            timing,
+			events:            make(chan event),
+			replies:           map[uint32]*reply{},
+			unplayed:          map[uint32]bool{},
+			interruption:      stoppedTimer(),
+			pause:             stoppedTimer(),
+			pendingTimer:      stoppedTimer(),
+			continuationTimer: stoppedTimer(),
 		}
 		defer c.workers.Wait()
 		defer cancel()
 		return c.run()
 	}
-}
-
-func closed() <-chan struct{} {
-	channel := make(chan struct{})
-	close(channel)
-	return channel
 }
 
 func stoppedTimer() *time.Timer {
@@ -94,6 +99,11 @@ type reply struct {
 }
 
 type phrase struct {
+	turn uint32
+	text string
+}
+
+type queuedResponse struct {
 	turn uint32
 	text string
 }
@@ -123,15 +133,29 @@ type controller struct {
 	lastTurnText      string
 	heardSinceTurn    bool
 
+	// pending is finalized speech held for turnGrace while it stays visible as
+	// the transcript. resumes counts local speech starts not yet matched by an
+	// endpoint or withdrawn partial, and utterance holds recognized continuation
+	// text. Either prevents submission while it is unresolved.
+	pending              string
+	pendingTimer         *time.Timer
+	graceDeadline        time.Time
+	graceRunning         bool
+	resumes              int
+	continuationTimer    *time.Timer
+	continuationDeadline time.Time
+	continuationRunning  bool
+
 	turn uint32
-	// dispatched closes once the agent has the latest submission, which the next
-	// one waits for so that messages arrive in order.
-	dispatched <-chan struct{}
-	replies    map[uint32]*reply // Only those still being generated.
-	phrases    []phrase
-	speaking   *synthesis
-	segment    uint32
-	unplayed   map[uint32]bool
+	// responseQueue keeps submissions in order locally while one Respond is
+	// active, so the next reaches the agent only after the previous returns.
+	responseQueue []queuedResponse
+	responding    bool
+	replies       map[uint32]*reply // Only those still being generated.
+	phrases       []phrase
+	speaking      *synthesis
+	segment       uint32
+	unplayed      map[uint32]bool
 
 	// unanswered counts the speech.started messages awaiting playback.resume.
 	unanswered   int
@@ -159,6 +183,10 @@ func (c *controller) run() error {
 			err = c.answerSpeech()
 		case <-c.pause.C:
 			err = c.speakPausedSentences()
+		case <-c.pendingTimer.C:
+			err = c.graceElapsed()
+		case <-c.continuationTimer.C:
+			err = c.continuationExpired()
 		}
 		if err != nil {
 			return err
@@ -214,6 +242,9 @@ func (c *controller) handle(message protocol.ClientMessage) error {
 		return c.hear(message.PCM)
 	case protocol.TextInput:
 		if text := strings.TrimSpace(message.Text); text != "" {
+			if err := c.flushPending(); err != nil {
+				return err
+			}
 			return c.submit(text, protocol.Typed)
 		}
 	case protocol.SpeechStarted:
@@ -221,8 +252,15 @@ func (c *controller) handle(message protocol.ClientMessage) error {
 		c.heardSinceTurn = true
 		c.userSpeaking, c.confirmed = true, false
 		c.interruption.Reset(c.timing.speechLimit)
+		if c.pending != "" || c.resumes > 0 {
+			c.armContinuation(c.timing.speechLimit)
+		}
+		c.resumes++
 	case protocol.SpeechEnded:
 		c.userSpeaking = false
+		if c.continuing() {
+			c.armContinuation(c.timing.quietGrace)
+		}
 		if c.confirmed {
 			return c.answerSpeech()
 		}
@@ -309,6 +347,10 @@ func (c *controller) recognitionStopped(cause error) error {
 	c.recognitionFailed = true
 	c.stopRecognition()
 	c.utterance = ""
+	c.clearContinuation()
+	if err := c.flushPending(); err != nil {
+		return err
+	}
 	if err := c.answerSpeech(); err != nil {
 		return err
 	}
@@ -328,27 +370,204 @@ func (c *controller) transcribe(transcript provider.Transcript) error {
 	if transcript.EndOfTurn && !c.heardSinceTurn && text == c.lastTurnText {
 		return nil
 	}
-	newWords := text != "" && text != c.utterance
-	c.utterance = text
-	if err := c.send(protocol.Transcript{Stable: transcript.Stable, Provisional: transcript.Provisional}); err != nil {
-		return err
-	}
 	if !transcript.EndOfTurn {
+		previous := c.utterance
+		newWords := text != "" && text != previous
+		c.utterance = text
+		stable, provisional := c.transcriptFor(transcript)
+		if err := c.send(protocol.Transcript{Stable: stable, Provisional: provisional}); err != nil {
+			return err
+		}
 		c.heardSinceTurn = c.heardSinceTurn || text != ""
 		if newWords {
 			return c.confirmSpeech()
 		}
-		return nil
+		if previous != "" && text == "" {
+			c.resolveContinuation()
+		}
+		return c.ensurePendingGrace()
 	}
+	hadContinuationText := c.utterance != ""
 	c.utterance = ""
 	if text == "" {
+		stable, provisional := c.transcriptFor(provider.Transcript{})
+		if err := c.send(protocol.Transcript{Stable: stable, Provisional: provisional}); err != nil {
+			return err
+		}
+		if hadContinuationText {
+			c.resolveContinuation()
+		}
+		if err := c.ensurePendingGrace(); err != nil {
+			return err
+		}
 		return c.answerQuietSpeech()
 	}
 	c.lastTurnText, c.heardSinceTurn = text, false
-	if err := c.submit(text, protocol.Speech); err != nil {
+	merged := joinSpeech(c.pending, text)
+	c.pending = merged
+	c.resolveContinuation()
+	c.stopGrace()
+	if err := c.send(protocol.Transcript{Stable: merged}); err != nil {
+		return err
+	}
+	if err := c.interrupt(); err != nil {
+		return err
+	}
+	if err := c.startGrace(); err != nil {
 		return err
 	}
 	return c.answerQuietSpeech()
+}
+
+// transcriptFor keeps held finalized speech visible while the recognizer
+// continues the same utterance.
+func (c *controller) transcriptFor(transcript provider.Transcript) (string, string) {
+	if c.pending == "" {
+		return transcript.Stable, transcript.Provisional
+	}
+	stable := strings.TrimSpace(transcript.Stable)
+	if stable == "" {
+		return c.pending, transcript.Provisional
+	}
+	return joinSpeech(c.pending, stable), transcript.Provisional
+}
+
+func joinSpeech(first, second string) string {
+	first, second = strings.TrimSpace(first), strings.TrimSpace(second)
+	switch {
+	case first == "":
+		return second
+	case second == "":
+		return first
+	default:
+		return first + " " + second
+	}
+}
+
+// ensurePendingGrace submits or schedules the remaining endpoint grace once a
+// continuation is gone, so noise cannot strand held speech or wait a full grace
+// again after a fallback.
+func (c *controller) ensurePendingGrace() error {
+	if c.pending == "" || c.continuing() || c.utterance != "" {
+		return nil
+	}
+	if c.timing.turnGrace <= 0 {
+		return c.flushPending()
+	}
+	if !time.Now().Before(c.graceDeadline) {
+		return c.flushPending()
+	}
+	if !c.graceRunning {
+		c.graceRunning = true
+		c.pendingTimer.Reset(time.Until(c.graceDeadline))
+	}
+	return nil
+}
+
+func (c *controller) continuing() bool {
+	if c.pending != "" {
+		return c.resumes > 0 || c.utterance != ""
+	}
+	return c.resumes > 1
+}
+
+func (c *controller) armContinuation(duration time.Duration) {
+	c.continuationDeadline = time.Now().Add(duration)
+	c.continuationRunning = true
+	c.continuationTimer.Reset(duration)
+}
+
+func (c *controller) stopContinuation() {
+	if c.continuationRunning {
+		c.continuationTimer.Stop()
+		c.continuationRunning = false
+	}
+	c.continuationDeadline = time.Time{}
+}
+
+func (c *controller) clearContinuation() {
+	c.resumes = 0
+	c.stopContinuation()
+}
+
+func (c *controller) resolveContinuation() {
+	if c.resumes > 0 {
+		c.resumes--
+	}
+	if !c.continuing() {
+		c.stopContinuation()
+		return
+	}
+	if c.continuationRunning {
+		return
+	}
+	if c.continuationDeadline.IsZero() {
+		if c.userSpeaking {
+			c.armContinuation(c.timing.speechLimit)
+		} else {
+			c.armContinuation(c.timing.quietGrace)
+		}
+		return
+	}
+	if !time.Now().Before(c.continuationDeadline) {
+		c.clearContinuation()
+	}
+}
+
+func (c *controller) continuationExpired() error {
+	if !c.continuing() {
+		c.stopContinuation()
+		return nil
+	}
+	c.continuationRunning = false
+	if c.utterance != "" && c.pending != "" {
+		return nil
+	}
+	c.clearContinuation()
+	return c.ensurePendingGrace()
+}
+
+func (c *controller) startGrace() error {
+	if c.pending == "" {
+		return nil
+	}
+	if c.timing.turnGrace <= 0 {
+		return c.flushPending()
+	}
+	c.graceDeadline = time.Now().Add(c.timing.turnGrace)
+	c.graceRunning = true
+	c.pendingTimer.Reset(c.timing.turnGrace)
+	return nil
+}
+
+func (c *controller) stopGrace() {
+	if c.graceRunning {
+		c.pendingTimer.Stop()
+		c.graceRunning = false
+	}
+	c.graceDeadline = time.Time{}
+}
+
+func (c *controller) graceElapsed() error {
+	if c.pending == "" || !c.graceRunning {
+		return nil
+	}
+	c.graceRunning = false
+	if c.continuing() || c.utterance != "" {
+		return nil
+	}
+	return c.flushPending()
+}
+
+func (c *controller) flushPending() error {
+	if c.pending == "" {
+		return nil
+	}
+	text := c.pending
+	c.pending = ""
+	c.clearContinuation()
+	c.stopGrace()
+	return c.submit(text, protocol.Speech)
 }
 
 // confirmSpeech handles newly recognized words. Words that trail the end of
@@ -420,22 +639,34 @@ func (c *controller) submit(text string, source protocol.Source) error {
 		return err
 	}
 	c.replies[turn] = &reply{}
-	previous, dispatched := c.dispatched, make(chan struct{})
-	c.dispatched = dispatched
+	c.responseQueue = append(c.responseQueue, queuedResponse{turn, text})
+	c.respondNext()
+	return nil
+}
+
+func (c *controller) respondNext() {
+	if c.responding || len(c.responseQueue) == 0 || c.ctx.Err() != nil {
+		return
+	}
+	request := c.responseQueue[0]
+	c.responseQueue = c.responseQueue[1:]
+	c.responding = true
+	turn, text := request.turn, request.text
 	c.start(func() {
-		accepted := sync.OnceFunc(func() { close(dispatched) })
-		defer accepted()
-		select {
-		case <-previous:
-		case <-c.ctx.Done():
-			return
-		}
-		err := c.responder.Respond(c.ctx, text, accepted, func(delta string) error {
+		err := c.responder.Respond(c.ctx, text, func(delta string) error {
 			return c.post(c.ctx, func() error { return c.extendReply(turn, delta) })
 		})
 		// A failed post means the session is already ending.
-		_ = c.post(c.ctx, func() error { return c.endReply(turn, err) })
+		_ = c.post(c.ctx, func() error { return c.finishResponse(turn, err) })
 	})
+}
+
+func (c *controller) finishResponse(turn uint32, err error) error {
+	c.responding = false
+	if err := c.endReply(turn, err); err != nil {
+		return err
+	}
+	c.respondNext()
 	return nil
 }
 

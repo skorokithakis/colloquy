@@ -76,19 +76,34 @@ SAMPLES: dict[str, tuple[str, str]] = {
     "pause_unfinished": ("en", "Can you check the ... latest deployment?"),
     "pause_first": ("en", "I would like you to check the deployment"),
     "pause_second": ("en", "before we leave for lunch today."),
-    # No sentence ends inside it, so that endpointing cannot split it.
+    # No sentence ends inside it, so that the correction stays one turn even if the
+    # server's hold after an endpoint were not there.
     "interruption": ("en", "Actually, tell me about the weather instead."),
 }
 
 # Everything here only observes. The page receives the real microphone stream and
 # plays through its own unchanged graph; the taps are extra connections whose
-# output is silent. ScriptProcessorNode is deprecated, but it is the only way to
-# see every sample without loading a worklet module that the page's content
+# output is silent. Neither loads a worklet module, which the page's content
 # security policy would forbid.
+#
+# The microphone is tapped with a ScriptProcessorNode, which is deprecated and
+# can skip audio. The output must not be: it has to be known exactly what played
+# before a suspension of the context and what after. ScriptProcessorNode loses and
+# repeats buffers, and its callbacks can run long after their audio was rendered,
+# so the output is instead read through a MediaStreamTrackProcessor, which queues
+# every sample. Beside the audio it carries a counter from the same graph, whose
+# every sample is its own frame number on the context's clock.
+#
+# The clock is read when resume() is called, because it is certainly at rest then;
+# at the statechange event the last frames may not be counted yet. Wall times
+# follow from the frame number and from the typical (median) delay of delivery
+# between the same two suspensions. The quickest delay would not do: rendering
+# runs ahead in bursts, which would place audio before the resume() that let it
+# play.
 INSTRUMENTATION = """
 (() => {
   const check = window.check = {
-    microphone: [], output: [], sent: [], received: [], violations: [],
+    microphone: [], outputTaps: [], earlierOutputTaps: [], sent: [], received: [], violations: [],
     tracks: [], contexts: [], states: [], streams: [], outputLatency: null,
   };
   const now = () => performance.now();
@@ -115,16 +130,117 @@ INSTRUMENTATION = """
     constructor(...parameters) {
       super(...parameters);
       check.contexts.push(this);
+      // Set up now, so that the counter is running long before any audio. Only a
+      // context that connects something to its destination counts as output.
+      observers.set(this, observeOutput(this));
       this.addEventListener("statechange", () => check.states.push({at: now(), state: this.state}));
+    }
+
+    resume() {
+      if (this.state === "suspended") observers.get(this)?.observed.suspensions.push({position: this.currentTime, resumed: now()});
+      return super.resume();
     }
   };
 
-  const outputTaps = new WeakMap();
+  // A float holds every integer up to 2 ** 24, far more than this many frames.
+  const countedSeconds = 300;
+  const observeOutput = (context) => {
+    const rate = context.sampleRate;
+    const observed = {sampleRate: rate, quanta: [], suspensions: [], breaks: [], uncounted: 0};
+
+    const numbers = context.createBuffer(1, rate * countedSeconds, rate);
+    const data = numbers.getChannelData(0);
+    for (let frame = 0; frame < data.length; frame++) data[frame] = frame + 1;
+    const counter = context.createBufferSource();
+    counter.buffer = numbers;
+    const firstFrame = (Math.ceil(context.currentTime * rate / 128) + 10) * 128;
+    const merger = context.createChannelMerger(2);
+    const audio = context.createGain();
+    originalConnect.call(audio, merger, 0, 0);
+    originalConnect.call(counter, merger, 0, 1);
+    counter.start(firstFrame / rate);
+    const destination = context.createMediaStreamDestination();
+    originalConnect.call(merger, destination);
+
+    const [track] = destination.stream.getAudioTracks();
+    const reader = new MediaStreamTrackProcessor({track, maxBufferSize: 65535}).readable.getReader();
+    let previous = 0;
+    let quantum = null;
+    let squares = 0;
+    const read = async () => {
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) return;
+        const arrived = now();
+        const samples = new Float32Array(value.numberOfFrames);
+        const numbered = new Float32Array(value.numberOfFrames);
+        value.copyTo(samples, {planeIndex: 0, format: "f32-planar"});
+        value.copyTo(numbered, {planeIndex: 1, format: "f32-planar"});
+        value.close();
+        numbered.forEach((number, index) => {
+          if (number === 0 && previous === 0) {
+            if (samples[index] !== 0) observed.uncounted++;
+            return;
+          }
+          if (previous !== 0 && number !== previous + 1) observed.breaks.push([previous, number]);
+          previous = number;
+          const frame = firstFrame + number - 1;
+          quantum ??= Math.floor(frame / 128);
+          squares += samples[index] * samples[index];
+          if (frame % 128 === 127) {
+            observed.quanta.push([quantum * 128 / rate, arrived, Math.sqrt(squares / 128)]);
+            quantum = null;
+            squares = 0;
+          }
+        });
+      }
+    };
+    void read();
+    return {audio, observed};
+  };
+
+  // The number of suspensions of its context before a quantum played.
+  const interval = ({sampleRate, suspensions}, position) =>
+    suspensions.filter((s) => s.position < position + 64 / sampleRate).length;
+
+  // Why the output, and so what is concluded from it, cannot be trusted.
+  check.recordingFaults = () => [...check.earlierOutputTaps, ...check.outputTaps].flatMap((tap) => {
+    const faults = [];
+    if (tap.breaks.length > 0 || tap.uncounted > 0) {
+      faults.push(`the output was not recorded exactly: ${tap.breaks.length} breaks, ${tap.uncounted} samples unnumbered`);
+    }
+    const early = tap.quanta.filter(([position, arrived]) => {
+      const index = interval(tap, position);
+      return index > 0 && arrived < tap.suspensions[index - 1].resumed;
+    });
+    if (early.length > 0) {
+      faults.push(`${early.length} quanta from after a suspension arrived before the context was resumed`);
+    }
+    return faults;
+  });
+
+  // [start, end, level] in wall milliseconds.
+  check.output = () => check.outputTaps.flatMap((tap) => {
+    const {sampleRate, quanta} = tap;
+    const length = 128 / sampleRate;
+    const delays = [];
+    for (const [position, arrived] of quanta) {
+      (delays[interval(tap, position)] ??= []).push(arrived - (position + length) * 1000);
+    }
+    const typical = delays.map((values) => values.toSorted((a, b) => a - b)[values.length >> 1]);
+    return quanta.map(([position, , level]) => {
+      const delay = typical[interval(tap, position)];
+      return [position * 1000 + delay, (position + length) * 1000 + delay, level];
+    });
+  });
+
+  const observers = new WeakMap();
   AudioNode.prototype.connect = function (target, ...rest) {
     const result = originalConnect.call(this, target, ...rest);
     if (target instanceof AudioDestinationNode && check.contexts.includes(this.context)) {
-      if (!outputTaps.has(this.context)) outputTaps.set(this.context, tap(this.context, check.output));
-      originalConnect.call(this, outputTaps.get(this.context));
+      const {audio, observed} = observers.get(this.context);
+      if (!check.outputTaps.includes(observed)) check.outputTaps.push(observed);
+      originalConnect.call(this, audio);
       check.outputLatency = {base: this.context.baseLatency, output: this.context.outputLatency};
     }
     return result;
@@ -369,7 +485,7 @@ class Session:
         return "".join(m["data"]["text"] for m in self.messages("reply.delta") if m["data"]["turn"] == turn)
 
     def wait_audible(self, after: float = 0, seconds: float = 30) -> None:
-        self.wait(f"check.output.some((b) => b[0] >= {after} && b[2] > {OUTPUT_AUDIBLE})", "audible output", seconds)
+        self.wait(f"check.output().some((b) => b[0] >= {after} && b[2] > {OUTPUT_AUDIBLE})", "audible output", seconds)
 
     def wait_played_out(self, turn: int, seconds: float = 40) -> None:
         """Wait until the reply to turn has ended and all of its audio played."""
@@ -391,7 +507,8 @@ class Session:
         return self.evaluate(f"check.{name}")
 
     def audible(self, start: float, end: float) -> list[list[float]]:
-        return [block for block in self.blocks("output") if start <= block[0] < end and block[2] > OUTPUT_AUDIBLE]
+        output = self.evaluate("check.output()")
+        return [block for block in output if start <= block[0] < end and block[2] > OUTPUT_AUDIBLE]
 
     def now(self) -> float:
         return self.evaluate("performance.now()")
@@ -457,15 +574,18 @@ def browser_session(playwright: Playwright, origin: str, sound: Path, result: Re
         try:
             yield session
         finally:
+            # The evidence first, so that nothing found wrong below can lose it.
+            page.screenshot(path=OUTPUT / f"{result.name}-final.png", full_page=True)
             violations = session.evaluate("check.violations")
             result.failures.extend(problems)
             result.failures.extend(f"content security policy violation: {violation}" for violation in violations)
             trace = session.evaluate(
                 "({sent: check.sent, received: check.received, states: check.states, streams: check.streams, "
-                "outputLatency: check.outputLatency, microphone: check.microphone, output: check.output})"
+                "outputLatency: check.outputLatency, microphone: check.microphone, output: check.output(), "
+                "outputTaps: check.outputTaps, earlierOutputTaps: check.earlierOutputTaps})"
             )
             (OUTPUT / f"{result.name}-trace.json").write_text(json.dumps(trace))
-            page.screenshot(path=OUTPUT / f"{result.name}-final.png", full_page=True)
+            result.failures.extend(session.evaluate("check.recordingFaults()"))
     finally:
         browser.close()
 
@@ -552,6 +672,23 @@ def silenced(session: Session, onset: float) -> tuple[float, float]:
     raise CheckFailed("output did not go silent and come back")
 
 
+def playback_clock_evidence(session: Session, onset: float, until: float) -> dict[str, Any]:
+    """Describe the suspension that silenced the output and what was delivered late."""
+    # In one evaluation, because audio goes on arriving.
+    snapshot = session.evaluate("({taps: check.outputTaps, wall: check.output()})")
+    [tap], wall = snapshot["taps"], snapshot["wall"]
+    suspended = next(pause["position"] for pause in tap["suspensions"] if pause["resumed"] > onset)
+    late = [
+        (round((suspended - position) * 1000, 1), round(level, 3))
+        for (position, arrived, level), block in zip(tap["quanta"], wall, strict=True)
+        if level > OUTPUT_AUDIBLE and onset < arrived < until and arrived - block[1] > 100
+    ]
+    return {
+        "playback suspended at, context seconds": [round(pause["position"], 4) for pause in tap["suspensions"]],
+        "audible quanta delivered over 100 ms late, (ms before the suspension, level)": late,
+    }
+
+
 def spoken_turn(session: Session, expected: str, prefix: str, screenshot: str) -> None:
     session.start()
     session.listen()
@@ -627,34 +764,11 @@ def mixed(session: Session) -> None:
 
 
 def pause(session: Session) -> None:
-    pause_after_clause(session, SAMPLES["pause_sentence"][1])
+    spoken_turn(session, SAMPLES["pause_sentence"][1], "You said: ", "")
 
 
 def pause_unfinished(session: Session) -> None:
     spoken_turn(session, "Can you check the latest deployment?", "You said: ", "")
-
-
-def pause_after_clause(session: Session, expected: str) -> None:
-    """Report how many turns the speech became.
-
-    The words before the pause make a whole sentence, so ending the turn there is
-    a defensible reading of the speech. The README states this as a limit.
-    """
-    session.start()
-    session.listen()
-    session.wait_turn(1, 40)
-    session.wait(
-        f"""check.microphone.some((b) => b[2] > {MICROPHONE_LOUD})
-      && performance.now() - check.microphone.findLast((b) => b[2] > {MICROPHONE_LOUD})[1] > 4000""",
-        "silence after the speech",
-        40,
-    )
-    turns = session.turns()
-    session.result.measurements["turns the speech became"] = len(turns)
-    check_transcript(session.result, {**turns[0], "text": " ".join(t["text"] for t in turns)}, expected)
-    check_echo(session, turns[-1], "You said: ")
-    check_no_errors(session)
-    session.stop()
 
 
 def interruption(session: Session) -> None:
@@ -670,33 +784,62 @@ def interruption(session: Session) -> None:
     result.check(silent - onset < 1000, f"output stayed audible {silent - onset:.0f} ms after speech started")
     result.measurements["silence before the correction was submitted, ms"] = round(correction["at"] - silent)
 
-    session.wait_audible(correction["at"])
+    # The assistant answers one message at a time, so the correction is answered
+    # only once the story has streamed to its end.
+    session.wait(
+        f"check.received.some((m) => m.type === 'reply.end' && m.data.turn === {story['turn']})",
+        "end of the interrupted reply",
+        60,
+    )
     session.wait_played_out(correction["turn"])
+    story_end = next(m["at"] for m in session.messages("reply.end") if m["data"]["turn"] == story["turn"])
+    story_deltas = [m for m in session.messages("reply.delta") if m["data"]["turn"] == story["turn"]]
+    correction_deltas = [m for m in session.messages("reply.delta") if m["data"]["turn"] == correction["turn"]]
+    text_started = correction_deltas[0]["at"]
     answered = next(m["at"] for m in session.messages("segment.start") if m["data"]["turn"] == correction["turn"])
+    output = session.audible(answered, float("inf"))
+    if not output:
+        raise CheckFailed("the correction's reply was not audible")
+    result.check(text_started >= story_end, "the correction was answered before the interrupted reply ended")
+    grown = sum(len(m["data"]["text"]) for m in story_deltas if m["at"] > correction["at"])
+    result.check(grown > 0, "the interrupted reply's text did not continue")
+    result.check(
+        session.reply(story["turn"]).endswith("leaving an extra basket at her door."),
+        "the interrupted reply's text is incomplete",
+    )
+    result.check(
+        session.reply(correction["turn"]) == "You said: " + correction["text"],
+        f"the correction's reply is {session.reply(correction['turn'])!r}",
+    )
     returned = session.audible(silent, answered)
     result.check(not returned, f"{len(returned)} audible blocks of the interrupted reply before the correction's")
+    result.check(answered - silent >= 8000, f"only {answered - silent:.0f} ms of silence were observed")
     quiet_from = session.now()
-    before = len(session.reply(story["turn"]))
     session.sleep(8)
-    quiet_to = session.now()
-    grown = len(session.reply(story["turn"])) - before
-    result.measurements["quiet window, ms"] = round(quiet_to - quiet_from)
-    result.measurements["interrupted reply grew in the window, characters"] = grown
-    result.check(grown > 0, "the interrupted reply's text did not continue")
-    audible = session.audible(quiet_from, quiet_to)
-    result.check(not audible, f"{len(audible)} audible blocks while only the interrupted reply continued")
+    audible = session.audible(quiet_from, session.now())
+    result.check(not audible, f"{len(audible)} audible blocks after the correction's reply")
     late = [
         m
         for m in session.messages("segment.start")
         if m["data"]["turn"] == story["turn"] and m["at"] > correction["at"]
     ]
     result.check(not late, f"the interrupted reply was spoken again: {late}")
+    measurements = result.measurements
+    measurements.update(playback_clock_evidence(session, onset, answered))
+    measurements["story sent to end of its text, ms"] = round(story_end - story["at"])
+    measurements["interrupted reply grew after the correction, characters"] = grown
+    measurements["silence while the correction waited, ms"] = round(answered - silent)
+    measurements["WAIT FOR QUEUED REPLY: correction submitted to its first text, ms"] = round(
+        text_started - correction["at"]
+    )
+    measurements["correction submitted to end of the story's text, ms"] = round(story_end - correction["at"])
+    measurements["end of the story's text to correction's first text, ms"] = round(text_started - story_end)
+    measurements["end of the story's text to correction's first audible output, ms"] = round(output[0][0] - story_end)
+    measurements["correction submitted to its first audible output, ms"] = round(output[0][0] - correction["at"])
     result.check(len(session.turns()) == 2, f"turns: {[t['text'] for t in session.turns()]}")
     result.check(bool(session.messages("playback.cancel")), "no playback.cancel")
-    # The reply is still growing, so read it before the page.
-    received = session.reply(story["turn"])
     shown = session.page.locator("#conversation li").first.inner_text()
-    result.check(received in shown, "the interrupted reply's text is not shown")
+    result.check(session.reply(story["turn"]) in shown, "the interrupted reply's text is not shown")
     result.measurements["panel"] = session.panel()
     speech_end = max(b[1] for b in session.blocks("microphone") if b[2] > MICROPHONE_LOUD and b[0] < correction["at"])
     result.measurements["end of speech to submitted turn, ms"] = round(correction["at"] - speech_end)
@@ -812,7 +955,10 @@ def reconnect(session: Session) -> None:
     session.say("First session.")
     check_echo(session, session.wait_turn(1), "You said: ")
     session.stop()
-    session.evaluate("check.received.length = check.sent.length = check.microphone.length = check.output.length = 0")
+    session.evaluate(
+        "check.received.length = check.sent.length = check.microphone.length = 0;"
+        "check.earlierOutputTaps.push(...check.outputTaps.splice(0))"
+    )
     session.start()
     session.wait("check.streams.length === 2 && check.microphone.length > 0", "second microphone stream", 15)
     turn = session.wait_turn(1, 40)
@@ -849,7 +995,7 @@ def stretched_pause(name: str) -> list[tuple[float, array.array]]:
 
 
 def pause_fragments(session: Session) -> None:
-    pause_after_clause(session, f"{SAMPLES['pause_first'][1]} {SAMPLES['pause_second'][1]}")
+    spoken_turn(session, f"{SAMPLES['pause_first'][1]} {SAMPLES['pause_second'][1]}", "You said: ", "")
 
 
 def pause_fragment_sounds() -> list[tuple[float, array.array]]:

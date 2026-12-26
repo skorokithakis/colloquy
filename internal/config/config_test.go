@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadOrigin(t *testing.T) {
@@ -38,5 +39,38 @@ func TestSecretsAreRedacted(t *testing.T) {
 		if strings.Contains(output, "hunter2") {
 			t.Errorf("secret leaked: %s", output)
 		}
+	}
+}
+
+func TestLoadTurnGrace(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  time.Duration
+		valid bool
+	}{
+		{"default", "", 800 * time.Millisecond, true},
+		{"disabled", "0", 0, true},
+		{"custom", "250", 250 * time.Millisecond, true},
+		{"negative", "-1", 0, false},
+		{"decimal", "1.5", 0, false},
+		{"invalid", "abc", 0, false},
+		{"signed", "+5", 0, false},
+		{"overflow", "9223372036855", 0, false},
+		{"huge", "99999999999999999999", 0, false},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("COLLOQUY_TURN_GRACE_MS", test.value)
+			t.Setenv("COLLOQUY_ADDRESS", "")
+			t.Setenv("COLLOQUY_ORIGIN", "")
+			config, err := Load(true)
+			if (err == nil) != test.valid {
+				t.Fatalf("Load(%q) error = %v", test.value, err)
+			}
+			if test.valid && config.TurnGrace != test.want {
+				t.Fatalf("TurnGrace = %v, want %v", config.TurnGrace, test.want)
+			}
+		})
 	}
 }

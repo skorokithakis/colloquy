@@ -46,8 +46,7 @@ var greek = script{
 }
 
 // Respond implements provider.Responder.
-func (r *Responder) Respond(ctx context.Context, message string, accepted func(), emit func(text string) error) error {
-	accepted()
+func (r *Responder) Respond(ctx context.Context, message string, emit func(text string) error) error {
 	replies := english
 	if mainlyGreek(message) {
 		replies = greek

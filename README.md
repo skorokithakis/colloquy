@@ -35,6 +35,11 @@ Greek and in English otherwise:
 
 Case and punctuation do not matter. Replies arrive one word every 150 ms.
 
+Assistant requests are serialized in demo mode too. A message typed or spoken
+while a reply streams waits until that reply finishes, then runs in order.
+Interrupting stops the audio at once, and the interrupted reply's text keeps
+arriving while the later message waits.
+
 ## Configuration
 
 All settings are environment variables, read by the server only. The server does
@@ -50,6 +55,7 @@ not start without the required ones.
 | `STAVROBOT_MODEL` | Optional. Model name to request. |
 | `COLLOQUY_ADDRESS` | Listen address. Default `127.0.0.1:8737`. |
 | `COLLOQUY_ORIGIN` | The one origin browsers may use. Default `http://` plus the address. Required if the address is not loopback. |
+| `COLLOQUY_TURN_GRACE_MS` | Optional. Whole number of milliseconds a finalized spoken turn waits for resumed speech before it is submitted. Default `800`. `0` disables the hold. Negative, non-numeric or overflowing values stop the server from starting. |
 
 Requests must use the host in `COLLOQUY_ORIGIN`, so with the default you open
 `http://127.0.0.1:8737`, not `localhost`. There is no login: anyone who can reach
@@ -70,7 +76,8 @@ the assistant interrupt itself.
 "Microphone off" means no audio leaves the browser. A recognition stream that was
 already open stays connected, kept alive by pings, until you press Stop. If the
 microphone goes away in the middle of a sentence, that sentence may never be
-submitted.
+submitted. If speech recognition fails, held finalized speech is submitted
+before the error clears the transcript, and typing still works.
 
 ## Where your data goes
 
@@ -89,26 +96,39 @@ is governed by their settings and terms.
 
 These come from what Stavrobot's API currently offers:
 
-- Messages are sent in order, each once Stavrobot has started answering the one
-  before. A request with no response headers after 30 seconds is reported as
-  failed, and later messages then proceed.
-- A correction does not steer work in progress. It is queued as a new message,
-  and the earlier work, including tool actions, continues. Interrupting only
-  stops the speech.
+- Messages are sent in order, one assistant request at a time, in demo mode too.
+  The next message waits locally until the previous request has finished or
+  failed, so the wait ends when the previous request returns. A request with no
+  response headers after 30 seconds is reported as failed, and later messages
+  then proceed. A reply that keeps streaming holds later messages until it ends
+  or you press Stop.
+- A correction does not steer work in progress. Interrupting stops speech only,
+  so the earlier reply's text keeps arriving and the correction waits in the queue
+  until the earlier request finishes or fails. Earlier work, including tool
+  actions, continues.
 - Messages Stavrobot produces outside a request, such as reminders, never reach
   Colloquy.
 - Some status and error messages arrive as ordinary reply text, so they are shown
   and spoken as if the assistant said them.
 - A failed or disconnected request may still have been acted on. It is not sent
   again.
+- Pressing Stop ends the session and cancels the active assistant request from
+  this side. Queued messages and held spoken text are dropped.
 
 And in speech:
 
 - A very long reply is read aloud only in part. All of it is shown.
 - Recognition is hinted for English and Greek.
-- A short pause can end your turn, especially after words that already make a
-  whole sentence, but sometimes in the middle of one. What follows is a new turn
-  and stops the speech of the reply to the first.
+- The turn grace starts when speech recognition reports an endpoint, after your
+  voice stops, and defaults to 800 ms. Each further endpoint restarts the hold.
+  Speech resumed during the hold prevents submission and merges into the same
+  turn when recognition catches up. A pause longer than the grace can still end
+  your turn, especially after words that make a whole sentence. A later turn
+  stops the speech of the reply to the earlier one.
+- Finalized spoken text stays visible in the transcript while it waits out the
+  grace. Typed input submits any held finalized speech first, then the typed
+  message. Recognition failure submits held finalized speech before the error
+  clears the transcript.
 - Each spoken phrase is synthesized in one language, chosen by whether Greek or
   Latin letters prevail. Words in the other language may be mispronounced, as
   may Greek written in Latin letters.
@@ -120,7 +140,11 @@ And in speech:
     go vet ./...
     go test -race ./...
 
-The tests use local substitutes for Soniox and Stavrobot. They do not run the
+The Go tests use local substitutes for Soniox and Stavrobot, plus fake providers
+for the session controller. They cover serial request ordering and overlap,
+failure recovery, dropping queued requests and held speech on stop, turn grace
+merging, delayed recognition, noise, withdrawn continuations, recognition
+failure, zero grace, duplicate endpoints and config parsing. They do not run the
 page's JavaScript. The shared contracts are in
 [docs/contracts.md](docs/contracts.md).
 
@@ -140,17 +164,31 @@ Then run all scenarios, some by name, or list them:
     checks/browser.py english noise
     checks/browser.py --list
 
-It covers typed turns; spoken English, Greek and mixed turns; pauses inside a
-sentence; interrupting a long reply; short noise during a reply; a failing
+It covers typed turns; spoken English, Greek and mixed turns; a short pause inside
+a sentence; an unfinished sentence; two spoken fragments with a 0.7 s pause merged
+into one turn; interrupting a long reply and waiting for the queued correction
+after the interrupted reply's text ends; short noise during a reply; a failing
 assistant; a rejected Soniox key; Stop during a reply; starting again after Stop;
 release of the microphone and audio; the timing panel; console errors and content
-security policy violations. It prints the delays it measured and leaves
-screenshots, traces and server logs in `checks/output`.
+security policy violations. Every scenario runs in demo mode against real Soniox
+with synthetic speech from a fake microphone, and no real assistant is
+contacted. It prints the delays it measured and leaves screenshots for desktop,
+tablet and phone widths, trace JSON and server logs in `checks/output`.
+
+Measured delays use the synthetic microphone tap and the page's audio output
+clock. The local speech detector can fire about 300 ms early at the quiet end of a
+sentence, so the panel check allows 150 ms early and 400 ms late. Playback timing
+uses the median delivery delay between audio-context suspensions. Synthetic speech
+and Soniox recognition vary between runs, so checks use tolerance thresholds and a
+transcript word recall of at least 0.8. The checks do not exercise a real
+microphone, speaker echo, other browsers, a real microphone permission refusal or a
+real Stavrobot.
 
 A person still has to check, with real keys:
 
 1. Speak to it through a real microphone and headset, in a room with ordinary
-   noise. Cough and tap the microphone during a reply.
+   noise. Pause mid-sentence to try the turn grace, and cough and tap the
+   microphone during a reply.
 2. Judge how the voice sounds and pronounces English, Greek and a mixture.
 3. Refuse the microphone permission, and separately unplug the headset during a
    session. Typing still works.
@@ -158,5 +196,6 @@ A person still has to check, with real keys:
 5. Play replies through speakers, to see whether the echo makes the assistant
    interrupt itself.
 6. Check that the browser's recording indicator turns off after Stop.
-7. Against a real Stavrobot: interrupt a long reply with a correction and note
-   how it handles the queued message, then stop it and check the error shown.
+7. Against a real Stavrobot: interrupt a long reply with a correction and check
+   that the correction waits until the earlier reply finishes, then stop it and
+   check the error shown.

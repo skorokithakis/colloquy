@@ -54,7 +54,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	handler, err := newHandler(settings.Origin, services)
+	handler, err := newHandler(settings.Origin, services, settings.TurnGrace)
 	if err != nil {
 		return err
 	}
@@ -108,10 +108,10 @@ func newProviders(settings config.Config) (providers, error) {
 	return providers{recognizer, synthesizer, responder}, nil
 }
 
-func newHandler(origin string, services providers) (http.Handler, error) {
+func newHandler(origin string, services providers, turnGrace time.Duration) (http.Handler, error) {
 	assets, err := web.Assets()
 	if err != nil {
 		return nil, err
 	}
-	return server.New(origin, assets, session.New(services.recognizer, services.synthesizer, services.responder))
+	return server.New(origin, assets, session.New(services.recognizer, services.synthesizer, services.responder, turnGrace))
 }

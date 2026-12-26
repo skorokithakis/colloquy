@@ -20,7 +20,7 @@ func TestKeywordsAndLanguage(t *testing.T) {
 		"Καλημέρα Bob":             {prefix: "Είπατε: Καλημέρα Bob"},
 	} {
 		var reply strings.Builder
-		err := (&Responder{}).Respond(context.Background(), message, func() {}, func(text string) error {
+		err := (&Responder{}).Respond(context.Background(), message, func(text string) error {
 			reply.WriteString(text)
 			return nil
 		})

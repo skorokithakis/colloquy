@@ -50,7 +50,7 @@ func TestRespondFragmentedStream(t *testing.T) {
 		)
 	})
 	var got []string
-	err := client.Respond(context.Background(), "hi", func() {}, func(text string) error {
+	err := client.Respond(context.Background(), "hi", func(text string) error {
 		got = append(got, text)
 		return nil
 	})
@@ -104,7 +104,7 @@ func TestRespondFailuresSubmitOnce(t *testing.T) {
 				io.Copy(io.Discard, request.Body)
 				test.handler(writer, request)
 			})
-			err := client.Respond(context.Background(), "hi", func() {}, func(string) error { return test.emit })
+			err := client.Respond(context.Background(), "hi", func(string) error { return test.emit })
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("got %v, want an error containing %q", err, test.want)
 			}
@@ -126,24 +126,10 @@ func TestRespondCancellation(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := client.Respond(ctx, "hi", func() {}, func(string) error {
+	err := client.Respond(ctx, "hi", func(string) error {
 		cancel()
 		return nil
 	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("got %v", err)
-	}
-}
-
-func TestRespondAcceptedOnHeaders(t *testing.T) {
-	client := newClient(t, func(writer http.ResponseWriter, request *http.Request) {
-		io.Copy(io.Discard, request.Body)
-		stream(writer, "")
-		<-request.Context().Done()
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	err := client.Respond(ctx, "hi", cancel, func(string) error { return nil })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
 	}
@@ -167,11 +153,10 @@ func TestRespondHeaderTimeout(t *testing.T) {
 	defer cancel()
 	ignore := func(string) error { return nil }
 
-	accepted := false
-	if err := client.Respond(ctx, "stalled", func() { accepted = true }, ignore); err == nil || accepted || ctx.Err() != nil {
-		t.Fatalf("stalled request: error %v, accepted %t", err, accepted)
+	if err := client.Respond(ctx, "stalled", ignore); err == nil || ctx.Err() != nil {
+		t.Fatalf("stalled request: error %v", err)
 	}
-	if err := client.Respond(ctx, "next", func() {}, ignore); err != nil {
+	if err := client.Respond(ctx, "next", ignore); err != nil {
 		t.Fatalf("stream outlasting the header timeout: %v", err)
 	}
 	if count := requests.Load(); count != 2 {

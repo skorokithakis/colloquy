@@ -42,11 +42,10 @@ type Synthesizer interface {
 
 // Responder sends one user message to the agent.
 type Responder interface {
-	// Respond submits message exactly once, without retrying. It calls accepted,
-	// at most once and before emit, when the agent has received the message, so
-	// that a later message may be submitted. It calls emit with increments of public assistant text only. It returns nil only when
-	// the reply completed. After an error the message may or may not have been
-	// acted on, so it must not be sent again. Cancelling ctx stops listening
-	// and does not promise to stop the agent. It is safe for concurrent use.
-	Respond(ctx context.Context, message string, accepted func(), emit func(text string) error) error
+	// Respond submits message exactly once, without retrying. It calls emit with
+	// increments of public assistant text only. It returns nil only when the reply
+	// completed. After an error the message may or may not have been acted on, so
+	// it must not be sent again. Cancelling ctx stops listening and does not
+	// promise to stop the agent. It is safe for concurrent use.
+	Respond(ctx context.Context, message string, emit func(text string) error) error
 }
