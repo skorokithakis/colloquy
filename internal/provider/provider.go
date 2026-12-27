@@ -43,6 +43,24 @@ type Synthesizer interface {
 	Synthesize(ctx context.Context, text string, emit func(pcm []byte) error) error
 }
 
+// PreparingSynthesizer is a Synthesizer that can open a connection while the
+// reply text is still being generated.
+type PreparingSynthesizer interface {
+	// Prepare starts opening one connection in the background and returns a
+	// one-use synthesizer for it. The connection belongs to the caller, not to
+	// the shared Synthesizer.
+	Prepare(ctx context.Context) PreparedSynthesizer
+}
+
+// PreparedSynthesizer is a one-use Synthesizer whose phrase reuses the
+// connection that Prepare opened. If opening failed, Synthesize opens a
+// connection the normal way.
+type PreparedSynthesizer interface {
+	Synthesizer
+	// Close closes the connection if the prepared synthesizer was not used.
+	Close()
+}
+
 // Responder sends one user message to the agent.
 type Responder interface {
 	// Respond submits message exactly once, without retrying. It calls emit with

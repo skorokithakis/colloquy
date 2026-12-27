@@ -42,13 +42,21 @@ type timing struct {
 	// turnGrace is how long finalized speech waits for the user to resume before
 	// it is submitted. Zero disables the wait.
 	turnGrace time.Duration
+	// readyLifetime is how long a prepared synthesis connection waits unused.
+	readyLifetime time.Duration
 }
 
 var defaultTiming = timing{
 	quietGrace:  time.Second,
 	speechLimit: 5 * time.Second,
-	replyPause:  500 * time.Millisecond,
-	turnGrace:   800 * time.Millisecond,
+	// Assistant text usually arrives in parts well under 150 ms apart, so this
+	// still keeps "3." and "5" together while adding little delay to a sentence
+	// that ends the text so far, such as a short reply before a tool call.
+	replyPause: 150 * time.Millisecond,
+	turnGrace:  800 * time.Millisecond,
+	// Soniox closes idle synthesis connections after 40 seconds, so close an
+	// unused prepared one before that without sending keepalives.
+	readyLifetime: 30 * time.Second,
 }
 
 // New returns the function that runs one session with these providers. It
@@ -71,6 +79,7 @@ func newSessionFunc(recognizer provider.Recognizer, synthesizer provider.Synthes
 			timing:            timing,
 			events:            make(chan event),
 			replies:           map[uint32]*reply{},
+			turnTimings:       map[uint32]*turnTiming{},
 			awaitingSpoken:    map[uint32]bool{},
 			unplayed:          map[uint32]uint32{},
 			steerStreams:      map[uint32]*steerStream{},
@@ -81,6 +90,7 @@ func newSessionFunc(recognizer provider.Recognizer, synthesizer provider.Synthes
 			pause:             stoppedTimer(),
 			pendingTimer:      stoppedTimer(),
 			continuationTimer: stoppedTimer(),
+			preparedTimer:     stoppedTimer(),
 		}
 		if steerer, ok := responder.(provider.SteeringResponder); ok {
 			c.steering = steerer.OpenSteering()
@@ -112,6 +122,16 @@ type reply struct {
 type phrase struct {
 	turn uint32
 	text string
+}
+
+// turnTiming records the latency milestones of one turn. A turn that produces
+// no audio never logs these, so its entry is dropped when the turn is spoken.
+type turnTiming struct {
+	// speechEnded is zero for typed and tool turns.
+	speechEnded time.Time
+	submitted   time.Time
+	firstReply  time.Time
+	firstPhrase time.Time
 }
 
 type queuedResponse struct {
@@ -162,6 +182,7 @@ type controller struct {
 	// endpoint or withdrawn partial, and utterance holds recognized continuation
 	// text. Either prevents submission while it is unresolved.
 	pending              string
+	pendingEnded         time.Time
 	pendingTimer         *time.Timer
 	graceDeadline        time.Time
 	graceRunning         bool
@@ -170,7 +191,13 @@ type controller struct {
 	continuationDeadline time.Time
 	continuationRunning  bool
 
-	turn uint32
+	turn        uint32
+	turnTimings map[uint32]*turnTiming
+	// prepared is a synthesis connection opened while the assistant thinks. It
+	// belongs to this session, and at most one is held at a time.
+	prepared         provider.PreparedSynthesizer
+	preparedDeadline time.Time
+	preparedTimer    *time.Timer
 	// responseQueue keeps submissions in order locally while one Respond is
 	// active, so the next reaches the agent only after the previous returns.
 	responseQueue  []queuedResponse
@@ -206,6 +233,7 @@ type controller struct {
 }
 
 func (c *controller) run() error {
+	defer c.closePrepared()
 	if err := c.send(protocol.Ready{}); err != nil {
 		return err
 	}
@@ -225,6 +253,8 @@ func (c *controller) run() error {
 			err = c.graceElapsed()
 		case <-c.continuationTimer.C:
 			err = c.continuationExpired()
+		case <-c.preparedTimer.C:
+			c.expirePrepared()
 		}
 		if err != nil {
 			return err
@@ -285,7 +315,7 @@ func (c *controller) handle(message protocol.ClientMessage) error {
 			if err := c.flushPending(); err != nil {
 				return err
 			}
-			return c.submit(text, protocol.Typed)
+			return c.submit(text, protocol.Typed, time.Time{})
 		}
 	case protocol.SpeechStarted:
 		c.inputSeen = true
@@ -525,6 +555,7 @@ func (c *controller) transcribe(transcript provider.Transcript) error {
 	c.lastTurnText, c.heardSinceTurn = text, false
 	merged := joinSpeech(c.pending, text)
 	c.pending = merged
+	c.pendingEnded = time.Now()
 	c.resolveContinuation()
 	c.stopGrace()
 	if err := c.send(protocol.Transcript{Stable: merged}); err != nil {
@@ -684,10 +715,12 @@ func (c *controller) flushPending() error {
 		return nil
 	}
 	text := c.pending
+	ended := c.pendingEnded
 	c.pending = ""
+	c.pendingEnded = time.Time{}
 	c.clearContinuation()
 	c.stopGrace()
-	return c.submit(text, protocol.Speech)
+	return c.submit(text, protocol.Speech, ended)
 }
 
 // confirmSpeech handles newly recognized words. Words that trail the end of
@@ -749,14 +782,14 @@ func (c *controller) answerSpeech() error {
 	return nil
 }
 
-func (c *controller) submit(text string, source protocol.Source) error {
+func (c *controller) submit(text string, source protocol.Source, speechEnded time.Time) error {
 	if err := c.interrupt(); err != nil {
 		return err
 	}
 	return c.submitTurn(source, text, provider.Request{
 		Text:  text,
 		Tools: slices.Clone(c.tools),
-	})
+	}, speechEnded)
 }
 
 func (c *controller) submitToolResults(calls []provider.ToolCall, results []provider.ToolResult) error {
@@ -764,12 +797,14 @@ func (c *controller) submitToolResults(calls []provider.ToolCall, results []prov
 		Tools:       slices.Clone(c.tools),
 		ToolCalls:   slices.Clone(calls),
 		ToolResults: slices.Clone(results),
-	})
+	}, time.Time{})
 }
 
-func (c *controller) submitTurn(source protocol.Source, text string, request provider.Request) error {
+func (c *controller) submitTurn(source protocol.Source, text string, request provider.Request, speechEnded time.Time) error {
 	c.turn++
 	turn := c.turn
+	c.turnTimings[turn] = &turnTiming{speechEnded: speechEnded, submitted: time.Now()}
+	c.prepareSynthesis()
 	if err := c.send(protocol.TurnSubmitted{Turn: turn, Text: text, Source: source}); err != nil {
 		return err
 	}
@@ -1063,6 +1098,9 @@ func (c *controller) hasOlderActiveStream(turn uint32) bool {
 }
 
 func (c *controller) extendReply(turn uint32, delta string) error {
+	if timing := c.turnTimings[turn]; timing != nil && timing.firstReply.IsZero() && delta != "" {
+		timing.firstReply = time.Now()
+	}
 	if err := c.send(protocol.ReplyDelta{Turn: turn, Text: delta}); err != nil {
 		return err
 	}
@@ -1140,6 +1178,7 @@ func (c *controller) finishSpokenTurns() error {
 	slices.Sort(turns)
 	for _, turn := range turns {
 		delete(c.awaitingSpoken, turn)
+		delete(c.turnTimings, turn)
 		if err := c.send(protocol.ReplySpoken{Turn: turn}); err != nil {
 			return err
 		}
@@ -1171,9 +1210,45 @@ func (c *controller) queue(turn uint32, reply *reply, texts ...string) error {
 			reply.muted, reply.unspoken = true, ""
 			return c.send(protocol.Failure{Component: protocol.Synthesizer, Message: "The reply is too long to read aloud. The full reply is shown as text."})
 		}
+		if timing := c.turnTimings[turn]; timing != nil && timing.firstPhrase.IsZero() {
+			timing.firstPhrase = time.Now()
+		}
 		c.phrases = append(c.phrases, phrase{turn, strings.TrimSpace(text)})
 	}
 	return nil
+}
+
+func (c *controller) prepareSynthesis() {
+	if c.prepared != nil {
+		return
+	}
+	preparer, ok := c.synthesizer.(provider.PreparingSynthesizer)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	c.prepared = preparer.Prepare(c.ctx)
+	c.preparedDeadline = now.Add(c.timing.readyLifetime)
+	c.preparedTimer.Reset(c.timing.readyLifetime)
+}
+
+func (c *controller) expirePrepared() {
+	if c.prepared == nil {
+		return
+	}
+	c.prepared.Close()
+	c.prepared = nil
+	c.preparedDeadline = time.Time{}
+}
+
+func (c *controller) closePrepared() {
+	c.preparedTimer.Stop()
+	if c.prepared == nil {
+		return
+	}
+	c.prepared.Close()
+	c.prepared = nil
+	c.preparedDeadline = time.Time{}
 }
 
 func (c *controller) speakNext() {
@@ -1182,12 +1257,23 @@ func (c *controller) speakNext() {
 	}
 	next := c.phrases[0]
 	c.phrases = c.phrases[1:]
+	synth := c.synthesizer
+	if c.prepared != nil {
+		c.preparedTimer.Stop()
+		if time.Now().Before(c.preparedDeadline) {
+			synth = c.prepared
+		} else {
+			c.prepared.Close()
+		}
+		c.prepared = nil
+		c.preparedDeadline = time.Time{}
+	}
 	ctx, cancel := context.WithCancel(c.ctx)
 	job := &synthesis{turn: next.turn, cancel: cancel}
 	c.speaking = job
 	c.start(func() {
 		defer cancel()
-		err := c.synthesizer.Synthesize(ctx, next.text, func(pcm []byte) error {
+		err := synth.Synthesize(ctx, next.text, func(pcm []byte) error {
 			chunk := slices.Clone(pcm)
 			return c.post(ctx, func() error { return c.play(job, next.text, chunk) })
 		})
@@ -1206,11 +1292,31 @@ func (c *controller) play(job *synthesis, text string, pcm []byte) error {
 		c.segment++
 		job.segment = c.segment
 		c.unplayed[job.segment] = job.turn
+		c.logTurnTiming(job.turn, time.Now())
 		if err := c.send(protocol.SegmentStart{Turn: job.turn, Segment: job.segment, Text: text}); err != nil {
 			return err
 		}
 	}
 	return c.connection.SendAudio(c.ctx, job.segment, pcm)
+}
+
+// logTurnTiming writes one line per turn that reaches audio, with the durations
+// between its milestones and never any user or assistant text.
+func (c *controller) logTurnTiming(turn uint32, audioAt time.Time) {
+	timing := c.turnTimings[turn]
+	if timing == nil {
+		return
+	}
+	delete(c.turnTimings, turn)
+	reply := timing.firstReply.Sub(timing.submitted).Milliseconds()
+	phrase := timing.firstPhrase.Sub(timing.firstReply).Milliseconds()
+	audio := audioAt.Sub(timing.firstPhrase).Milliseconds()
+	if timing.speechEnded.IsZero() {
+		log.Printf("turn %d: submit_to_reply=%dms reply_to_phrase=%dms phrase_to_audio=%dms", turn, reply, phrase, audio)
+		return
+	}
+	speech := timing.submitted.Sub(timing.speechEnded).Milliseconds()
+	log.Printf("turn %d: speech_to_submit=%dms submit_to_reply=%dms reply_to_phrase=%dms phrase_to_audio=%dms", turn, speech, reply, phrase, audio)
 }
 
 func (c *controller) endSegment(job *synthesis, err error) error {

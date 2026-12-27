@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -138,6 +139,194 @@ func TestSynthesisStreamsWholeSamples(t *testing.T) {
 	}
 	if got := <-received; got != `{"stream_id":"phrase","text":"Καλημέρα, Bob.","text_end":true}` {
 		t.Errorf("text = %s", got)
+	}
+}
+
+func TestPreparedConnectionCloseClosesUnusedSocket(t *testing.T) {
+	accepted := make(chan struct{})
+	closed := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		socket, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer socket.CloseNow()
+		close(accepted)
+		if _, _, err := socket.Read(request.Context()); err == nil {
+			t.Error("prepared connection received a message")
+		}
+		close(closed)
+	}))
+	t.Cleanup(server.Close)
+	synth := synthesizer(t, "ws"+strings.TrimPrefix(server.URL, "http"))
+	prepared := synth.Prepare(testContext(t))
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prepared connection did not open")
+	}
+	prepared.Close()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("unused prepared connection was not closed")
+	}
+}
+
+func TestPreparedConnectionCloseDoesNotWaitForHandshake(t *testing.T) {
+	requests := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests <- struct{}{}
+		<-release
+		socket, err := websocket.Accept(writer, request, nil)
+		if err == nil {
+			socket.CloseNow()
+		}
+	}))
+	t.Cleanup(func() {
+		unblock()
+		server.Close()
+	})
+	synth := synthesizer(t, "ws"+strings.TrimPrefix(server.URL, "http"))
+	prepared := synth.Prepare(testContext(t))
+	select {
+	case <-requests:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prepared connection did not start dialling")
+	}
+	closed := make(chan struct{})
+	go func() {
+		prepared.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked on the opening handshake")
+	}
+	unblock()
+}
+
+func TestPreparedConnectionFallsBackAfterOpenFailure(t *testing.T) {
+	firstAttempt := make(chan struct{})
+	var mu sync.Mutex
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		attempts++
+		attempt := attempts
+		mu.Unlock()
+		if attempt == 1 {
+			close(firstAttempt)
+			http.Error(writer, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		socket, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer socket.CloseNow()
+		for range 2 {
+			if _, _, err := socket.Read(request.Context()); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		for _, response := range []string{
+			`{"audio":"AQI=","audio_end":true,"stream_id":"phrase"}`,
+			`{"terminated":true,"stream_id":"phrase"}`,
+		} {
+			if err := socket.Write(request.Context(), websocket.MessageText, []byte(response)); err != nil {
+				return
+			}
+		}
+		socket.Read(request.Context())
+	}))
+	t.Cleanup(server.Close)
+	synth := synthesizer(t, "ws"+strings.TrimPrefix(server.URL, "http"))
+	ctx := testContext(t)
+	prepared := synth.Prepare(ctx)
+	defer prepared.Close()
+	select {
+	case <-firstAttempt:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prepared connection did not start dialling")
+	}
+	if err := prepared.Synthesize(ctx, "Hello", func([]byte) error { return nil }); err != nil {
+		t.Fatalf("Synthesize returned %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 2 {
+		t.Fatalf("dial attempts = %d, want 2", attempts)
+	}
+}
+
+func TestPreparedConnectionWaitsInsteadOfDiallingAgain(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	requests := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests <- struct{}{}
+		<-release
+		socket, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer socket.CloseNow()
+		for range 2 {
+			if _, _, err := socket.Read(request.Context()); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		for _, response := range []string{
+			`{"audio":"AQI=","audio_end":true,"stream_id":"phrase"}`,
+			`{"terminated":true,"stream_id":"phrase"}`,
+		} {
+			if err := socket.Write(request.Context(), websocket.MessageText, []byte(response)); err != nil {
+				return
+			}
+		}
+		socket.Read(request.Context())
+	}))
+	t.Cleanup(func() {
+		unblock()
+		server.Close()
+	})
+	synth := synthesizer(t, "ws"+strings.TrimPrefix(server.URL, "http"))
+	ctx := testContext(t)
+	prepared := synth.Prepare(ctx)
+	defer prepared.Close()
+	select {
+	case <-requests:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prepared connection did not start dialling")
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- prepared.Synthesize(ctx, "Hello", func([]byte) error { return nil })
+	}()
+	select {
+	case <-requests:
+		t.Fatal("dialled a second connection while the prepared one was opening")
+	case <-time.After(50 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Synthesize returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Synthesize did not finish")
 	}
 }
 

@@ -5,7 +5,9 @@ The Go definitions are authoritative:
 - `internal/protocol`: browser messages and `Connection`.
 - `internal/provider`: `Recognizer`, `Synthesizer`, `Responder` and, for
   steering, `SteeringResponder` and `Steering`. Tool-capable responders also
-  implement `RequestResponder` and `RequestSteering`.
+  implement `RequestResponder` and `RequestSteering`. A `Synthesizer` may also
+  implement `PreparingSynthesizer`, whose `Prepare` returns a one-use
+  `PreparedSynthesizer`.
 - `internal/server`: `SessionFunc`, which runs one session over a `Connection`.
 
 ## Authentication
@@ -115,6 +117,26 @@ when no phrase for the turn is queued or being synthesized and every segment of
 the turn was reported `finished` or discarded by `playback.cancel`. A turn that
 never produced audio gets it as soon as it ends. Paused playback delays it until
 the remaining segments finish or are discarded.
+
+## Synthesis preparation
+
+When a turn is submitted, the controller calls `Prepare` once if it holds no
+prepared synthesizer, which starts opening one connection in the background for
+that session. The next phrase synthesized spends it, waiting if its connection
+is still opening rather than opening another. A phrase left over from an earlier
+reply may take it. At most one prepared connection exists per session, and all
+other phrases open one connection each as usual.
+
+If opening the prepared connection fails, or it has expired, the phrase opens
+its own connection the normal way without retrying. The prepared connection
+belongs to the session, not to the shared synthesizer. An unused connection is
+closed after 30 seconds, before Soniox's 40-second idle timeout, with no
+keepalive, and the session calls `Close` when it ends. `Close` does not wait for
+an opening handshake to finish: it marks the connection discarded and cancels
+the opening, and the opening attempt closes any socket it obtains afterwards.
+When a phrase uses the prepared connection, the adapter logs the reuse together
+with how long opening took and how long the phrase waited for it, instead of an
+opening time for that phrase.
 
 ## Interruption
 

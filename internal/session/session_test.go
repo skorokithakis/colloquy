@@ -1,9 +1,13 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -593,6 +597,68 @@ func TestStalledSentenceIsSpoken(t *testing.T) {
 		t.Fatalf("phrase = %q", synthesis.text)
 	}
 	h.disconnect()
+}
+
+func TestTurnLatencyLogs(t *testing.T) {
+	check := func(t *testing.T, output string, speech bool) {
+		t.Helper()
+		pattern := `turn 1: submit_to_reply=\d+ms reply_to_phrase=\d+ms phrase_to_audio=\d+ms`
+		if speech {
+			pattern = `turn 1: speech_to_submit=\d+ms submit_to_reply=\d+ms reply_to_phrase=\d+ms phrase_to_audio=\d+ms`
+		} else if strings.Contains(output, "speech_to_submit") {
+			t.Errorf("typed turn logged speech timing: %q", output)
+		}
+		if matched, err := regexp.MatchString(pattern, output); err != nil || !matched {
+			t.Fatalf("log = %q, want match for %s", output, pattern)
+		}
+	}
+
+	t.Run("typed", func(t *testing.T) {
+		var logged bytes.Buffer
+		log.SetOutput(&logged)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+		h := start(t, patient)
+		h.speaking("One. ")
+		h.disconnect()
+		output := logged.String()
+		check(t, output, false)
+		for _, secret := range []string{"question", "One."} {
+			if strings.Contains(output, secret) {
+				t.Errorf("log quotes %q: %q", secret, output)
+			}
+		}
+	})
+
+	t.Run("speech", func(t *testing.T) {
+		var logged bytes.Buffer
+		log.SetOutput(&logged)
+		t.Cleanup(func() { log.SetOutput(os.Stderr) })
+		h := start(t, patient)
+		h.client(protocol.Microphone{PCM: []byte{0, 0}})
+		h.hear("spoken words", true)
+		h.expect(
+			protocol.Transcript{Stable: "spoken words"},
+			protocol.TurnSubmitted{Turn: 1, Text: "spoken words", Source: protocol.Speech},
+		)
+		response := receive(t, h.responder)
+		if err := response.emit("Spoken reply. "); err != nil {
+			t.Fatal(err)
+		}
+		h.expect(protocol.ReplyDelta{Turn: 1, Text: "Spoken reply. "})
+		synthesis := receive(t, h.synthesizer)
+		if err := synthesis.emit([]byte("a1")); err != nil {
+			t.Fatal(err)
+		}
+		h.expect(protocol.SegmentStart{Turn: 1, Segment: 1, Text: strings.TrimSpace(synthesis.text)}, audio{1, "a1"})
+		h.disconnect()
+		output := logged.String()
+		check(t, output, true)
+		for _, secret := range []string{"spoken words", "Spoken reply."} {
+			if strings.Contains(output, secret) {
+				t.Errorf("log quotes %q: %q", secret, output)
+			}
+		}
+	})
 }
 
 func TestFailuresAreReportedWithoutReplay(t *testing.T) {

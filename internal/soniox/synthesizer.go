@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"sync"
 	"time"
 	"unicode"
+
+	"github.com/coder/websocket"
 
 	"colloquy/internal/config"
 	"colloquy/internal/protocol"
@@ -28,7 +32,10 @@ type Synthesizer struct {
 	URL string
 }
 
-var _ provider.Synthesizer = (*Synthesizer)(nil)
+var (
+	_ provider.Synthesizer          = (*Synthesizer)(nil)
+	_ provider.PreparingSynthesizer = (*Synthesizer)(nil)
+)
 
 // NewSynthesizer returns a synthesizer that authenticates with apiKey and
 // speaks with voice, a built-in voice name or a cloned voice identifier. The key
@@ -78,11 +85,115 @@ func (s *Synthesizer) Synthesize(ctx context.Context, text string, emit func(pcm
 	return err
 }
 
+// Prepare implements provider.PreparingSynthesizer.
+func (s *Synthesizer) Prepare(ctx context.Context) provider.PreparedSynthesizer {
+	openContext, cancel := context.WithCancel(ctx)
+	prepared := &preparedSynthesizer{
+		synthesizer: s,
+		context:     openContext,
+		cancel:      cancel,
+		ready:       make(chan struct{}),
+	}
+	go prepared.open()
+	return prepared
+}
+
+// preparedSynthesizer holds at most one connection for one session.
+type preparedSynthesizer struct {
+	synthesizer *Synthesizer
+	context     context.Context
+	cancel      context.CancelFunc
+	// ready is closed when the opening attempt finishes or the connection is
+	// discarded before it could open.
+	ready chan struct{}
+
+	mu           sync.Mutex
+	socket       *websocket.Conn
+	dialDuration time.Duration
+	used         bool
+	closed       bool
+}
+
+func (p *preparedSynthesizer) open() {
+	started := time.Now()
+	socket, err := dial(p.context, p.synthesizer.URL, p.synthesizer.apiKey)
+	duration := time.Since(started)
+	p.mu.Lock()
+	if p.closed || err != nil {
+		p.mu.Unlock()
+		if socket != nil {
+			socket.CloseNow()
+		}
+		close(p.ready)
+		return
+	}
+	p.socket = socket
+	p.dialDuration = duration
+	close(p.ready)
+	p.mu.Unlock()
+}
+
+// Synthesize implements provider.PreparedSynthesizer.
+func (p *preparedSynthesizer) Synthesize(ctx context.Context, text string, emit func(pcm []byte) error) error {
+	var waited time.Duration
+	select {
+	case <-p.ready:
+	default:
+		waitStart := time.Now()
+		select {
+		case <-p.ready:
+			waited = time.Since(waitStart)
+		case <-ctx.Done():
+			p.Close()
+			return ctx.Err()
+		}
+	}
+	p.cancel()
+	p.mu.Lock()
+	if p.used || p.closed || p.socket == nil {
+		p.used = true
+		p.mu.Unlock()
+		return p.synthesizer.synthesize(ctx, text, emit)
+	}
+	p.used = true
+	socket := p.socket
+	p.socket = nil
+	opened := p.dialDuration
+	p.mu.Unlock()
+	log.Printf("synthesis: reused ready connection opened in %d ms, waited %d ms", opened.Milliseconds(), waited.Milliseconds())
+	return p.synthesizer.speak(ctx, socket, text, emit)
+}
+
+// Close implements provider.PreparedSynthesizer.
+func (p *preparedSynthesizer) Close() {
+	p.mu.Lock()
+	if p.used || p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	socket := p.socket
+	p.socket = nil
+	p.mu.Unlock()
+	p.cancel()
+	if socket != nil {
+		socket.CloseNow()
+	}
+}
+
 func (s *Synthesizer) synthesize(ctx context.Context, text string, emit func(pcm []byte) error) error {
+	started := time.Now()
 	socket, err := dial(ctx, s.URL, s.apiKey)
 	if err != nil {
 		return err
 	}
+	// Opening the connection is per phrase, and together with the session's turn
+	// timings it shows how much of the speech delay is connection setup.
+	log.Printf("synthesis: opened connection in %d ms", time.Since(started).Milliseconds())
+	return s.speak(ctx, socket, text, emit)
+}
+
+func (s *Synthesizer) speak(ctx context.Context, socket *websocket.Conn, text string, emit func(pcm []byte) error) error {
 	// Closing the connection also ends the stream at Soniox.
 	defer socket.CloseNow()
 
