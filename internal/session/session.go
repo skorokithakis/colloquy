@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 	"strings"
@@ -25,6 +26,8 @@ const (
 	// further behind than this is treated as failed, because dropping samples
 	// would silently corrupt the transcript and blocking would stop keepalives.
 	microphoneQueueChunks = 256
+
+	replyFailureMessage = "The reply failed. Your message may or may not have been acted on, and it was not sent again."
 )
 
 type timing struct {
@@ -68,11 +71,17 @@ func newSessionFunc(recognizer provider.Recognizer, synthesizer provider.Synthes
 			timing:            timing,
 			events:            make(chan event),
 			replies:           map[uint32]*reply{},
-			unplayed:          map[uint32]bool{},
+			unplayed:          map[uint32]uint32{},
+			steerStreams:      map[uint32]*steerStream{},
+			turnStream:        map[uint32]uint32{},
+			orphaned:          map[uint32]error{},
 			interruption:      stoppedTimer(),
 			pause:             stoppedTimer(),
 			pendingTimer:      stoppedTimer(),
 			continuationTimer: stoppedTimer(),
+		}
+		if steerer, ok := responder.(provider.SteeringResponder); ok {
+			c.steering = steerer.OpenSteering()
 		}
 		defer c.workers.Wait()
 		defer cancel()
@@ -106,6 +115,24 @@ type phrase struct {
 type queuedResponse struct {
 	turn uint32
 	text string
+}
+
+type queuedInput struct {
+	text   string
+	source protocol.Source
+}
+
+type steerStream struct {
+	request    uint32
+	routed     uint32
+	started    bool
+	stoppable  bool
+	correction bool
+	confirmed  bool
+	steeredAck bool
+	stopped    bool
+	cancelled  bool
+	cancel     context.CancelFunc
 }
 
 type synthesis struct {
@@ -155,7 +182,26 @@ type controller struct {
 	phrases       []phrase
 	speaking      *synthesis
 	segment       uint32
-	unplayed      map[uint32]bool
+	unplayed      map[uint32]uint32 // Segment to the turn that owns it.
+
+	// Steering state is used only when the responder supports it.
+	steering         provider.Steering
+	steerStreams     map[uint32]*steerStream // Keyed by the submitting turn.
+	turnStream       map[uint32]uint32       // Turn to the stream that answers it.
+	startingTurn     uint32                  // Stream awaiting its first chunk.
+	cancelAvailable  uint32
+	stopping         bool
+	stopSequence     uint64
+	stopTurn         uint32
+	stopOwner        uint32
+	stopTurnLimit    uint32
+	stopPending      map[uint32]bool
+	stopHeldSpeech   string
+	stopHeldDeadline time.Time
+	stopHeldHidden   bool
+	stopInputs       []queuedInput
+	stopApplied      bool
+	orphaned         map[uint32]error // Correction streams whose reply waits for an older stream.
 
 	// unanswered counts the speech.started messages awaiting playback.resume.
 	unanswered   int
@@ -245,14 +291,20 @@ func (c *controller) handle(message protocol.ClientMessage) error {
 			if err := c.flushPending(); err != nil {
 				return err
 			}
+			if c.stopping && c.stopHeldSpeech != "" {
+				c.stopInputs = append(c.stopInputs, queuedInput{text, protocol.Typed})
+				return nil
+			}
 			return c.submit(text, protocol.Typed)
 		}
+	case protocol.InputCancel:
+		return c.cancelSteering(message.Turn)
 	case protocol.SpeechStarted:
 		c.unanswered++
 		c.heardSinceTurn = true
 		c.userSpeaking, c.confirmed = true, false
 		c.interruption.Reset(c.timing.speechLimit)
-		if c.pending != "" || c.resumes > 0 {
+		if c.pending != "" || c.stopHeldSpeech != "" || c.resumes > 0 {
 			c.armContinuation(c.timing.speechLimit)
 		}
 		c.resumes++
@@ -354,6 +406,9 @@ func (c *controller) recognitionStopped(cause error) error {
 	if err := c.answerSpeech(); err != nil {
 		return err
 	}
+	if c.stopHeldSpeech != "" {
+		c.stopHeldHidden = true
+	}
 	if err := c.send(protocol.Transcript{}); err != nil {
 		return err
 	}
@@ -375,6 +430,9 @@ func (c *controller) transcribe(transcript provider.Transcript) error {
 		newWords := text != "" && text != previous
 		c.utterance = text
 		stable, provisional := c.transcriptFor(transcript)
+		if c.stopHeldSpeech != "" {
+			c.stopHeldHidden = true
+		}
 		if err := c.send(protocol.Transcript{Stable: stable, Provisional: provisional}); err != nil {
 			return err
 		}
@@ -391,6 +449,9 @@ func (c *controller) transcribe(transcript provider.Transcript) error {
 	c.utterance = ""
 	if text == "" {
 		stable, provisional := c.transcriptFor(provider.Transcript{})
+		if c.stopHeldSpeech != "" {
+			c.stopHeldHidden = true
+		}
 		if err := c.send(protocol.Transcript{Stable: stable, Provisional: provisional}); err != nil {
 			return err
 		}
@@ -407,6 +468,9 @@ func (c *controller) transcribe(transcript provider.Transcript) error {
 	c.pending = merged
 	c.resolveContinuation()
 	c.stopGrace()
+	if c.stopHeldSpeech != "" {
+		c.stopHeldHidden = true
+	}
 	if err := c.send(protocol.Transcript{Stable: merged}); err != nil {
 		return err
 	}
@@ -465,7 +529,7 @@ func (c *controller) ensurePendingGrace() error {
 }
 
 func (c *controller) continuing() bool {
-	if c.pending != "" {
+	if c.pending != "" || c.stopHeldSpeech != "" {
 		return c.resumes > 0 || c.utterance != ""
 	}
 	return c.resumes > 1
@@ -520,7 +584,7 @@ func (c *controller) continuationExpired() error {
 		return nil
 	}
 	c.continuationRunning = false
-	if c.utterance != "" && c.pending != "" {
+	if c.utterance != "" && (c.pending != "" || c.stopHeldSpeech != "") {
 		return nil
 	}
 	c.clearContinuation()
@@ -567,6 +631,10 @@ func (c *controller) flushPending() error {
 	c.pending = ""
 	c.clearContinuation()
 	c.stopGrace()
+	if c.stopping && c.stopHeldSpeech != "" {
+		c.stopInputs = append(c.stopInputs, queuedInput{text, protocol.Speech})
+		return nil
+	}
 	return c.submit(text, protocol.Speech)
 }
 
@@ -635,11 +703,19 @@ func (c *controller) submit(text string, source protocol.Source) error {
 	}
 	c.turn++
 	turn := c.turn
+	if source == protocol.Speech && c.stopHeldSpeech != "" {
+		c.stopHeldHidden = true
+	}
 	if err := c.send(protocol.TurnSubmitted{Turn: turn, Text: text, Source: source}); err != nil {
 		return err
 	}
 	c.replies[turn] = &reply{}
 	c.responseQueue = append(c.responseQueue, queuedResponse{turn, text})
+	if c.steering != nil {
+		c.turnStream[turn] = turn
+		c.dispatchSteering()
+		return nil
+	}
 	c.respondNext()
 	return nil
 }
@@ -670,6 +746,520 @@ func (c *controller) finishResponse(turn uint32, err error) error {
 	return nil
 }
 
+func (c *controller) dispatchSteering() {
+	if c.steering == nil || c.stopping || c.startingTurn != 0 || len(c.responseQueue) == 0 || c.ctx.Err() != nil {
+		return
+	}
+	request := c.responseQueue[0]
+	c.responseQueue = c.responseQueue[1:]
+	streamContext, cancel := context.WithCancel(c.ctx)
+	correction := false
+	for _, other := range c.steerStreams {
+		if other.request < request.turn && !other.cancelled && !other.steeredAck {
+			correction = true
+			break
+		}
+	}
+	stream := &steerStream{
+		request:    request.turn,
+		routed:     request.turn,
+		correction: correction,
+		confirmed:  !correction,
+		cancel:     cancel,
+	}
+	c.steerStreams[request.turn] = stream
+	c.turnStream[request.turn] = request.turn
+	c.startingTurn = request.turn
+	c.start(func() {
+		defer cancel()
+		err := c.steering.Respond(streamContext, request.turn, request.text, func(event provider.SteeringEvent) error {
+			return c.post(c.ctx, func() error { return c.handleSteeringEvent(request.turn, event) })
+		})
+		_ = c.post(c.ctx, func() error { return c.finishSteering(request.turn, err) })
+	})
+}
+
+func (c *controller) handleSteeringEvent(request uint32, event provider.SteeringEvent) error {
+	stream := c.steerStreams[request]
+	if stream == nil || stream.cancelled {
+		return nil
+	}
+	switch event.Kind {
+	case provider.SteeringStarted:
+		stream.started = true
+		stream.stoppable = event.Stoppable
+		if c.startingTurn == request {
+			c.startingTurn = 0
+			c.dispatchSteering()
+		}
+		return c.updateCancelAvailable()
+	case provider.SteeringDelta:
+		if event.Request == request {
+			stream.confirmed = true
+		}
+		if c.replies[event.Request] == nil {
+			return nil
+		}
+		return c.extendReply(event.Request, event.Text)
+	case provider.SteeringApplied:
+		stream.confirmed = true
+		if stream.routed != event.Target {
+			if c.replies[stream.routed] != nil {
+				if err := c.endReply(stream.routed, nil); err != nil {
+					return err
+				}
+			}
+			stream.routed = event.Target
+		}
+		c.turnStream[event.Target] = request
+		if targetStream := c.steerStreams[event.Target]; targetStream != nil {
+			targetStream.confirmed = true
+		}
+		delete(c.orphaned, event.Target)
+		return c.updateCancelAvailable()
+	case provider.SteeringSteered:
+		stream.steeredAck = true
+		stream.confirmed = true
+		c.turnStream[request] = event.Target
+		delete(c.orphaned, request)
+		targetStream := c.steerStreams[event.Target]
+		targetClosed := targetStream == nil || targetStream.cancelled || targetStream.stopped
+		if targetClosed && c.replies[request] != nil {
+			if err := c.endReply(request, nil); err != nil {
+				return err
+			}
+		}
+		return c.updateCancelAvailable()
+	case provider.SteeringStopped:
+		return c.handleSteeringStopped(request, stream)
+	}
+	return nil
+}
+
+func (c *controller) handleSteeringStopped(request uint32, stream *steerStream) error {
+	stream.stopped = true
+	if c.stopping && !c.stopApplied && c.streamStoppedForCancel(request, stream) {
+		return c.applyCancelled()
+	}
+	if stream.cancelled {
+		return nil
+	}
+	turns := c.turnsForStream(request)
+	stream.cancelled = true
+	stream.cancel()
+	if len(turns) == 0 {
+		return c.updateCancelAvailable()
+	}
+	if err := c.silenceTurns(turns); err != nil {
+		return err
+	}
+	if err := c.endReplies(turns, nil); err != nil {
+		return err
+	}
+	if err := c.settleDeferred(); err != nil {
+		return err
+	}
+	return c.updateCancelAvailable()
+}
+
+func (c *controller) finishSteering(request uint32, err error) error {
+	stream := c.steerStreams[request]
+	if stream == nil {
+		if c.startingTurn == request {
+			c.startingTurn = 0
+			c.dispatchSteering()
+		}
+		return c.updateCancelAvailable()
+	}
+	delete(c.steerStreams, request)
+	stream.cancel()
+	wasStarting := c.startingTurn == request
+	if wasStarting {
+		c.startingTurn = 0
+	}
+	if stream.cancelled {
+		if err := c.settleDeferred(); err != nil {
+			return err
+		}
+		if wasStarting {
+			c.dispatchSteering()
+		}
+		return c.updateCancelAvailable()
+	}
+	if !stream.started {
+		if err := c.endReplies([]uint32{request}, err); err != nil {
+			return err
+		}
+	} else if stream.steeredAck {
+		if err != nil {
+			if failure := c.fail(protocol.Responder, replyFailureMessage, err); failure != nil {
+				return failure
+			}
+		}
+	} else if stream.correction && !stream.confirmed && c.hasOlderActiveStream(request) && c.turnStream[request] == request && c.replies[request] != nil {
+		turns := c.turnsForStream(request)
+		others := slices.DeleteFunc(turns, func(turn uint32) bool { return turn == request })
+		if len(others) > 0 {
+			if err := c.endReplies(others, err); err != nil {
+				return err
+			}
+		}
+		c.orphaned[request] = err
+	} else {
+		turns := c.turnsForStream(request)
+		if err := c.endReplies(turns, err); err != nil {
+			return err
+		}
+	}
+	if err := c.settleDeferred(); err != nil {
+		return err
+	}
+	if wasStarting {
+		c.dispatchSteering()
+	}
+	return c.updateCancelAvailable()
+}
+
+func (c *controller) settleDeferred() error {
+	for turn, err := range c.orphaned {
+		if c.replies[turn] == nil {
+			delete(c.orphaned, turn)
+			continue
+		}
+		if c.hasOlderActiveStream(turn) {
+			continue
+		}
+		if endErr := c.endReplies([]uint32{turn}, err); endErr != nil {
+			return endErr
+		}
+		delete(c.orphaned, turn)
+	}
+	return nil
+}
+
+func (c *controller) turnsForStream(owner uint32) []uint32 {
+	var turns []uint32
+	for turn := range c.replies {
+		if c.turnStream[turn] == owner {
+			turns = append(turns, turn)
+		}
+	}
+	slices.Sort(turns)
+	return turns
+}
+
+func (c *controller) cancellableSteeringTurn() uint32 {
+	var chosen *steerStream
+	for _, stream := range c.steerStreams {
+		if !stream.started || !stream.stoppable || stream.cancelled || stream.steeredAck {
+			continue
+		}
+		if stream.correction && !stream.confirmed && c.hasOlderActiveStream(stream.request) {
+			continue
+		}
+		if chosen == nil || stream.request < chosen.request {
+			chosen = stream
+		}
+	}
+	if chosen == nil {
+		return 0
+	}
+	var latest uint32
+	for turn := range c.replies {
+		if c.turnStream[turn] == chosen.request && turn > latest {
+			latest = turn
+		}
+	}
+	return latest
+}
+
+func (c *controller) hasOlderActiveStream(turn uint32) bool {
+	for request, stream := range c.steerStreams {
+		if request < turn && !stream.cancelled && !stream.steeredAck && !stream.stopped {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *controller) setCancelAvailable(turn uint32) error {
+	if c.cancelAvailable == turn {
+		return nil
+	}
+	c.cancelAvailable = turn
+	return c.send(protocol.CancelAvailable{Turn: turn})
+}
+
+func (c *controller) updateCancelAvailable() error {
+	if c.steering == nil || c.stopping {
+		return nil
+	}
+	return c.setCancelAvailable(c.cancellableSteeringTurn())
+}
+
+func (c *controller) cancelSteering(turn uint32) error {
+	if c.steering == nil {
+		return c.fail(protocol.Responder, "Cancellation is not available for this reply.", errors.New("steering is disabled"))
+	}
+	if c.stopping {
+		return c.fail(protocol.Responder, "Cancellation is already in progress.", errors.New("cancellation is already in progress"))
+	}
+	if turn == 0 || turn != c.cancelAvailable {
+		return c.fail(protocol.Responder, "Cancellation is no longer available.", errors.New("stale cancellation request"))
+	}
+	owner, found := c.turnStream[turn]
+	stream := c.steerStreams[owner]
+	if !found || stream == nil || !stream.started || !stream.stoppable || stream.cancelled {
+		if failure := c.fail(protocol.Responder, "Cancellation is no longer available.", errors.New("stale cancellation target")); failure != nil {
+			return failure
+		}
+		return c.updateCancelAvailable()
+	}
+	c.stopping = true
+	c.stopTurn = turn
+	c.stopOwner = owner
+	c.stopTurnLimit = c.turn
+	c.stopPending = map[uint32]bool{}
+	for _, queued := range c.responseQueue {
+		c.stopPending[queued.turn] = true
+	}
+	c.stopHeldSpeech, c.stopHeldDeadline, c.stopHeldHidden = "", time.Time{}, false
+	c.stopInputs = nil
+	c.detachHeldSpeech()
+	c.stopApplied = false
+	c.stopSequence++
+	sequence := c.stopSequence
+	c.start(func() {
+		result, err := c.steering.Stop(c.ctx, owner)
+		_ = c.post(c.ctx, func() error { return c.finishStop(sequence, result, err) })
+	})
+	return nil
+}
+
+func (c *controller) finishStop(sequence uint64, result provider.StopResult, err error) error {
+	if sequence != c.stopSequence {
+		return nil
+	}
+	if c.ctx.Err() != nil {
+		return c.ctx.Err()
+	}
+	if c.stopApplied {
+		c.stopping = false
+		if failure := c.reportStopOutcome(result, err); failure != nil {
+			return failure
+		}
+		c.dispatchSteering()
+		return nil
+	}
+	if err != nil || result == provider.StopIgnored {
+		if failure := c.reportStopOutcome(result, err); failure != nil {
+			return failure
+		}
+		if restoreErr := c.restoreCancelledInputs(); restoreErr != nil {
+			return restoreErr
+		}
+		c.stopping = false
+		if updateErr := c.updateCancelAvailable(); updateErr != nil {
+			return updateErr
+		}
+		c.dispatchSteering()
+		return nil
+	}
+	c.stopping = false
+	return c.applyCancelled()
+}
+
+func (c *controller) reportStopOutcome(result provider.StopResult, err error) error {
+	switch {
+	case err == nil && result == provider.StopStopped:
+		return nil
+	case errors.Is(err, provider.ErrStopStale):
+		return c.fail(protocol.Responder, "Cancellation is no longer available.", err)
+	case errors.Is(err, provider.ErrStopUnsupported):
+		return c.fail(protocol.Responder, "Cancellation is not available for this reply.", err)
+	case err != nil:
+		return c.fail(protocol.Responder, "Cancellation failed. The reply may still continue.", err)
+	default:
+		return c.fail(protocol.Responder, "Cancellation was not applied. The reply may still continue.", errors.New("Stavrobot ignored stop control"))
+	}
+}
+
+func (c *controller) streamStoppedForCancel(request uint32, stream *steerStream) bool {
+	if request == c.stopOwner || c.turnStream[request] == c.stopOwner {
+		return true
+	}
+	return request > c.stopOwner && request <= c.stopTurnLimit && !stream.confirmed
+}
+
+func (c *controller) streamBelongsToCancel(request uint32, stream *steerStream) bool {
+	return request == c.stopOwner || c.turnStream[request] == c.stopOwner || stream.stopped
+}
+
+func (c *controller) applyCancelled() error {
+	c.stopApplied = true
+	c.stopping = false
+	affectedStreams := map[uint32]bool{}
+	for request, stream := range c.steerStreams {
+		if c.streamBelongsToCancel(request, stream) {
+			affectedStreams[request] = true
+			stream.cancelled = true
+			stream.cancel()
+		}
+	}
+	kept := c.responseQueue[:0]
+	for _, queued := range c.responseQueue {
+		if !c.stopPending[queued.turn] {
+			kept = append(kept, queued)
+		}
+	}
+	c.responseQueue = kept
+	var turns []uint32
+	for replyTurn := range c.replies {
+		if replyTurn > c.stopTurnLimit && !c.stopPending[replyTurn] {
+			continue
+		}
+		if c.turnStream[replyTurn] == c.stopOwner || affectedStreams[replyTurn] || c.stopPending[replyTurn] || replyTurn == c.stopTurn {
+			turns = append(turns, replyTurn)
+		}
+	}
+	slices.Sort(turns)
+	if err := c.silenceTurns(turns); err != nil {
+		return err
+	}
+	if err := c.discardHeldSpeech(); err != nil {
+		return err
+	}
+	if err := c.endReplies(turns, nil); err != nil {
+		return err
+	}
+	if err := c.settleDeferred(); err != nil {
+		return err
+	}
+	c.stopPending = nil
+	c.clearStopHeldSpeech()
+	if err := c.updateCancelAvailable(); err != nil {
+		return err
+	}
+	if err := c.flushStopInputs(); err != nil {
+		return err
+	}
+	c.dispatchSteering()
+	return nil
+}
+
+func (c *controller) flushStopInputs() error {
+	inputs := c.stopInputs
+	c.stopInputs = nil
+	for _, input := range inputs {
+		if err := c.submit(input.text, input.source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *controller) silenceTurns(turns []uint32) error {
+	affected := make(map[uint32]bool, len(turns))
+	for _, turn := range turns {
+		affected[turn] = true
+	}
+	for turn, reply := range c.replies {
+		if affected[turn] {
+			reply.muted, reply.unspoken = true, ""
+		}
+	}
+	c.phrases = slices.DeleteFunc(c.phrases, func(p phrase) bool { return affected[p.turn] })
+	if c.speaking != nil && affected[c.speaking.turn] {
+		c.speaking.cancel()
+		c.speaking = nil
+	}
+	var through uint32
+	for segment, turn := range c.unplayed {
+		if affected[turn] && segment > through {
+			through = segment
+		}
+	}
+	if through == 0 {
+		return nil
+	}
+	for segment := range c.unplayed {
+		if segment <= through {
+			delete(c.unplayed, segment)
+		}
+	}
+	return c.send(protocol.PlaybackCancel{ThroughSegment: through})
+}
+
+func (c *controller) detachHeldSpeech() {
+	if c.pending == "" {
+		return
+	}
+	c.stopHeldSpeech = c.pending
+	c.stopHeldDeadline = c.graceDeadline
+	c.pending = ""
+	c.stopGrace()
+}
+
+func (c *controller) clearStopHeldSpeech() {
+	c.stopHeldSpeech, c.stopHeldDeadline, c.stopHeldHidden = "", time.Time{}, false
+}
+
+func (c *controller) restoreCancelledInputs() error {
+	if c.stopHeldSpeech != "" {
+		if len(c.stopInputs) == 0 {
+			return c.restoreHeldPending()
+		}
+		old := c.stopHeldSpeech
+		c.clearStopHeldSpeech()
+		if err := c.send(protocol.Transcript{Stable: old}); err != nil {
+			return err
+		}
+		if err := c.submit(old, protocol.Speech); err != nil {
+			return err
+		}
+	}
+	inputs := c.stopInputs
+	c.stopInputs = nil
+	for _, input := range inputs {
+		if err := c.submit(input.text, input.source); err != nil {
+			return err
+		}
+	}
+	c.stopPending = nil
+	return nil
+}
+
+func (c *controller) restoreHeldPending() error {
+	old, deadline := c.stopHeldSpeech, c.stopHeldDeadline
+	c.clearStopHeldSpeech()
+	hadPending := c.pending != ""
+	c.pending = joinSpeech(old, c.pending)
+	if !hadPending && c.graceDeadline.IsZero() {
+		c.graceDeadline = deadline
+		c.graceRunning = false
+	}
+	if err := c.send(protocol.Transcript{Stable: c.pending, Provisional: c.utterance}); err != nil {
+		return err
+	}
+	c.stopPending = nil
+	return c.ensurePendingGrace()
+}
+
+func (c *controller) discardHeldSpeech() error {
+	if c.stopHeldSpeech == "" {
+		return nil
+	}
+	hidden := c.stopHeldHidden
+	c.clearStopHeldSpeech()
+	if c.pending != "" || hidden {
+		return nil
+	}
+	if c.utterance == "" {
+		return c.send(protocol.Transcript{})
+	}
+	return c.send(protocol.Transcript{Provisional: c.utterance})
+}
+
 func (c *controller) extendReply(turn uint32, delta string) error {
 	if err := c.send(protocol.ReplyDelta{Turn: turn, Text: delta}); err != nil {
 		return err
@@ -685,18 +1275,35 @@ func (c *controller) extendReply(turn uint32, delta string) error {
 }
 
 func (c *controller) endReply(turn uint32, err error) error {
-	reply := c.replies[turn]
-	if err := c.queue(turn, reply, reply.unspoken); err != nil {
-		return err
+	return c.endReplies([]uint32{turn}, err)
+}
+
+func (c *controller) endReplies(turns []uint32, err error) error {
+	slices.Sort(turns)
+	ended := make([]uint32, 0, len(turns))
+	for _, turn := range turns {
+		reply := c.replies[turn]
+		if reply == nil {
+			continue
+		}
+		if queueErr := c.queue(turn, reply, reply.unspoken); queueErr != nil {
+			return queueErr
+		}
+		delete(c.replies, turn)
+		delete(c.turnStream, turn)
+		ended = append(ended, turn)
 	}
-	delete(c.replies, turn)
 	if err != nil {
-		message := "The reply failed. Your message may or may not have been acted on, and it was not sent again."
-		if err := c.fail(protocol.Responder, message, err); err != nil {
-			return err
+		if failure := c.fail(protocol.Responder, replyFailureMessage, err); failure != nil {
+			return failure
 		}
 	}
-	return c.send(protocol.ReplyEnd{Turn: turn})
+	for _, turn := range ended {
+		if sendErr := c.send(protocol.ReplyEnd{Turn: turn}); sendErr != nil {
+			return sendErr
+		}
+	}
+	return nil
 }
 
 func (c *controller) speakPausedSentences() error {
@@ -757,7 +1364,7 @@ func (c *controller) play(job *synthesis, text string, pcm []byte) error {
 	if job.segment == 0 {
 		c.segment++
 		job.segment = c.segment
-		c.unplayed[job.segment] = true
+		c.unplayed[job.segment] = job.turn
 		if err := c.send(protocol.SegmentStart{Turn: job.turn, Segment: job.segment, Text: text}); err != nil {
 			return err
 		}

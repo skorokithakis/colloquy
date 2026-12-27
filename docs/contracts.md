@@ -3,7 +3,8 @@
 The Go definitions are authoritative:
 
 - `internal/protocol`: browser messages and `Connection`.
-- `internal/provider`: `Recognizer`, `Synthesizer` and `Responder`.
+- `internal/provider`: `Recognizer`, `Synthesizer`, `Responder` and, for
+  steering, `SteeringResponder` and `Steering`.
 - `internal/server`: `SessionFunc`, which runs one session over a `Connection`.
 
 ## Session
@@ -34,6 +35,7 @@ Binary frames are mono signed 16-bit little-endian PCM:
 | Type | Data | Meaning |
 |---|---|---|
 | `input.text` | `text` | A typed message. |
+| `input.cancel` | `turn` | Cancel the work behind the turn last named by `cancel.available`. Sent by the Cancel button or an exact typed `/stop`, never by speech. |
 | `speech.started` | | Local detection fired; playback is already paused. |
 | `speech.ended` | | Local detection went quiet. Not a turn boundary. |
 | `playback.progress` | `segment`, `playedMilliseconds`, `finished` | Send when a segment starts, periodically, and when it finishes. |
@@ -46,7 +48,8 @@ Binary frames are mono signed 16-bit little-endian PCM:
 | `transcript` | `stable`, `provisional` | The whole current utterance; replaces the last one. |
 | `turn.submitted` | `turn`, `text`, `source` (`speech` or `typed`) | Transcript boundary: clear the live transcript if `source` is `speech`. |
 | `reply.delta` | `turn`, `text` | Public assistant text to append. |
-| `reply.end` | `turn` | No more text for this turn, whether it succeeded or failed. |
+| `reply.end` | `turn` | No more text for this turn, whether it succeeded, failed, was cancelled or was superseded by a steered correction. |
+| `cancel.available` | `turn` | The turn that can be cancelled now. Zero revokes it. |
 | `segment.start` | `turn`, `segment`, `text` | Audio for this segment follows. |
 | `segment.end` | `segment` | All audio for this segment was sent. |
 | `playback.resume` | | Answers one `speech.started`. |
@@ -125,8 +128,9 @@ held speech.
 
 - `Synthesize` is cancelled through its context when its audio becomes obsolete.
 - `Respond` is not cancelled by an interruption, because the agent may be running
-  tools. Cancel it only when the session ends. Never repeat a submission.
-- Only one `Respond` is active per session, in demo mode as well as with
+  tools. Cancel it only when the session ends or an explicit cancellation
+  succeeds. Never repeat a submission.
+- Without steering, only one `Respond` is active per session, in demo mode as well as with
   Stavrobot. Later submissions stay in a local ordered queue until the active
   `Respond` returns, whether it completed or failed. The queue has no fixed length
   or timeout; a reply that keeps streaming holds later requests until it ends or
@@ -145,6 +149,50 @@ held speech.
   speech, stop all work and return.
 - `Failure.message` is written by the server for the user. Do not forward raw
   provider errors, and never log credentials or audio.
+
+## Steering
+
+Off unless the responder returns a `Steering` session, which the Stavrobot client
+does with `STAVROBOT_STEER=true`. Demo mode never does.
+
+Wire protocol with Stavrobot:
+
+- Every completion request sends `X-Stavrobot-Steer: true`. The first chunk of a
+  stream carries its completion `id`.
+- The next submission is sent after the first chunk of the previous one. Streams
+  stay open together.
+- A correction that merges ends its own stream with
+  `stavrobot: {event: "steered", into: <id>}`. It has no reply text.
+- The original stream sends `stavrobot: {event: "steering_applied",
+  request: <id>}` before the updated text, once per correction. Text after the
+  marker belongs to that correction's turn. The two streams are independent, so
+  the marker and the acknowledgement arrive in either order. Neither is spoken.
+- A correction that is too late streams an ordinary reply.
+- A response header `X-Stavrobot-Stop: true` says the stream can be cancelled. The
+  control request has the message `/stop`, the steer header and
+  `X-Stavrobot-Stop: <id>`. It answers `stopped` or `stop_ignored` and is bounded
+  to 10 seconds. `stopped` can also arrive on the affected streams first, and is
+  authoritative whenever it arrives. No control request is sent for a stream that
+  did not offer it.
+- If a correction stream ends after its first chunk before an acknowledgement,
+  its reply is retained while an earlier stream could still send
+  `steering_applied` for it. If all earlier streams end without that marker, the
+  reply fails.
+
+Cancellation in the controller:
+
+- The target is the oldest running stream that offers it. A correction that is
+  not yet confirmed is never the target.
+- While the control request is pending, new input is accepted and held back.
+  Held speech from before the request is detached from speech finalized later,
+  so later speech stays separate and is kept.
+- On success the target's work and corrections confirmed as steered into it stop,
+  queued messages and held speech from before the request are discarded, and
+  audio owned by the cancelled turns is cancelled. Ordinary streams that have not
+  been confirmed as steered stay open until the backend sends them `stopped` or
+  they finish; audio owned by other turns and the microphone carry on.
+- On `stop_ignored`, a stale target or a failure, the browser gets an `error`,
+  nothing is discarded and held-back or restored input is sent.
 
 ## Ownership
 

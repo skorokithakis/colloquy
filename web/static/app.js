@@ -9,6 +9,7 @@ import {SpeechDetector} from "./speech-detector.js";
  *   | {type: "turn.submitted", data: {turn: number, text: string, source: "speech" | "typed"}}
  *   | {type: "reply.delta", data: {turn: number, text: string}}
  *   | {type: "reply.end", data: {turn: number}}
+ *   | {type: "cancel.available", data: {turn: number}}
  *   | {type: "segment.start", data: {turn: number, segment: number, text: string}}
  *   | {type: "segment.end", data: {segment: number}}
  *   | {type: "playback.resume"}
@@ -40,6 +41,7 @@ function find(id, type) {
 
 const view = {
   toggle: find("toggle", HTMLButtonElement),
+  cancel: find("cancel", HTMLButtonElement),
   connection: find("connection", HTMLElement),
   microphone: find("microphone", HTMLElement),
   errors: find("errors", HTMLUListElement),
@@ -118,6 +120,8 @@ class Session {
   #lastSpeech = null;
   /** @type {number | null} */
   #interrupted = null;
+  /** Turn whose active work the server can cancel, or zero. */
+  #cancellableTurn = 0;
   #onClosed;
 
   /** @param {() => void} onClosed */
@@ -148,12 +152,21 @@ class Session {
     showTranscript("", "");
     view.connection.textContent = "Not connected";
     view.microphone.textContent = "Microphone off";
+    this.#cancellableTurn = 0;
+    view.cancel.hidden = true;
     this.#onClosed();
   }
 
   /** @param {string} text */
   sendText(text) {
     this.#send("input.text", {text});
+  }
+
+  /** @returns {boolean} False when no turn can be cancelled. */
+  cancel() {
+    if (this.#cancellableTurn === 0) return false;
+    this.#send("input.cancel", {turn: this.#cancellableTurn});
+    return true;
   }
 
   /**
@@ -246,6 +259,10 @@ class Session {
       }
       case "reply.end":
         break;
+      case "cancel.available":
+        this.#cancellableTurn = message.data.turn;
+        view.cancel.hidden = this.#cancellableTurn === 0;
+        break;
       case "segment.start":
         this.#segmentTurns.set(message.data.segment, message.data.turn);
         this.#playback.start(message.data.segment);
@@ -315,10 +332,19 @@ view.toggle.addEventListener("click", () => {
   });
 });
 
+view.cancel.addEventListener("click", () => {
+  if (session) session.cancel();
+});
+
 view.composer.addEventListener("submit", (event) => {
   event.preventDefault();
   const text = view.message.value.trim();
   if (!session || !text) return;
+  if (text === "/stop") {
+    view.message.value = "";
+    if (!session.cancel()) showError("Cancellation is not available right now.");
+    return;
+  }
   session.sendText(text);
   view.message.value = "";
 });

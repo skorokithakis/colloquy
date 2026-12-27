@@ -747,6 +747,13 @@ def typed(session: Session) -> None:
     for row in ("turn", "interruption"):
         session.result.check(session.panel()[row] == "–", f"a typed turn filled the panel's {row} row")
     check_no_errors(session)
+    # The demo assistant cannot be steered, so there is nothing to cancel.
+    session.result.check(session.page.locator("#cancel").is_hidden(), "Cancel is shown in demo mode")
+    session.say("/stop")
+    session.wait("document.querySelectorAll('#errors li').length > 0", "error for /stop", 5)
+    errors = session.errors()
+    session.result.check(errors == ["Cancellation is not available right now."], f"errors after /stop: {errors}")
+    session.result.check(len(session.turns()) == 1, "/stop was sent as a message")
     session.stop()
 
 

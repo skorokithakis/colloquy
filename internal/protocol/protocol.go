@@ -26,8 +26,8 @@ type Connection interface {
 	SendAudio(ctx context.Context, segment uint32, pcm []byte) error
 }
 
-// ClientMessage is Microphone, TextInput, SpeechStarted, SpeechEnded or
-// PlaybackProgress.
+// ClientMessage is Microphone, TextInput, InputCancel, SpeechStarted,
+// SpeechEnded or PlaybackProgress.
 type ClientMessage interface{ clientMessage() }
 
 // Microphone is a binary frame of input audio.
@@ -36,6 +36,11 @@ type Microphone struct{ PCM []byte }
 // TextInput is a typed message.
 type TextInput struct {
 	Text string `json:"text"`
+}
+
+// InputCancel asks the server to cancel the active work of a turn.
+type InputCancel struct {
+	Turn uint32 `json:"turn"`
 }
 
 // SpeechStarted reports that the browser detected speech and paused playback.
@@ -53,6 +58,7 @@ type PlaybackProgress struct {
 
 func (Microphone) clientMessage()       {}
 func (TextInput) clientMessage()        {}
+func (InputCancel) clientMessage()      {}
 func (SpeechStarted) clientMessage()    {}
 func (SpeechEnded) clientMessage()      {}
 func (PlaybackProgress) clientMessage() {}
@@ -69,6 +75,8 @@ func DecodeClient(frame []byte) (ClientMessage, error) {
 	switch envelope.Type {
 	case "input.text":
 		return decode[TextInput](envelope.Data)
+	case "input.cancel":
+		return decode[InputCancel](envelope.Data)
 	case "speech.started":
 		return SpeechStarted{}, nil
 	case "speech.ended":
@@ -127,6 +135,12 @@ type ReplyEnd struct {
 	Turn uint32 `json:"turn"`
 }
 
+// CancelAvailable says the turn whose active work the server can cancel, or
+// zero when cancellation is unavailable.
+type CancelAvailable struct {
+	Turn uint32 `json:"turn"`
+}
+
 // SegmentStart introduces the audio of one phrase of a reply.
 type SegmentStart struct {
 	Turn    uint32 `json:"turn"`
@@ -166,16 +180,17 @@ type Failure struct {
 	Message   string    `json:"message"`
 }
 
-func (Ready) serverType() string          { return "session.ready" }
-func (Transcript) serverType() string     { return "transcript" }
-func (TurnSubmitted) serverType() string  { return "turn.submitted" }
-func (ReplyDelta) serverType() string     { return "reply.delta" }
-func (ReplyEnd) serverType() string       { return "reply.end" }
-func (SegmentStart) serverType() string   { return "segment.start" }
-func (SegmentEnd) serverType() string     { return "segment.end" }
-func (PlaybackResume) serverType() string { return "playback.resume" }
-func (PlaybackCancel) serverType() string { return "playback.cancel" }
-func (Failure) serverType() string        { return "error" }
+func (Ready) serverType() string           { return "session.ready" }
+func (Transcript) serverType() string      { return "transcript" }
+func (TurnSubmitted) serverType() string   { return "turn.submitted" }
+func (ReplyDelta) serverType() string      { return "reply.delta" }
+func (ReplyEnd) serverType() string        { return "reply.end" }
+func (CancelAvailable) serverType() string { return "cancel.available" }
+func (SegmentStart) serverType() string    { return "segment.start" }
+func (SegmentEnd) serverType() string      { return "segment.end" }
+func (PlaybackResume) serverType() string  { return "playback.resume" }
+func (PlaybackCancel) serverType() string  { return "playback.cancel" }
+func (Failure) serverType() string         { return "error" }
 
 // EncodeServer builds a text frame for the browser.
 func EncodeServer(message ServerMessage) ([]byte, error) {

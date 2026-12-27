@@ -42,6 +42,45 @@ func TestSecretsAreRedacted(t *testing.T) {
 	}
 }
 
+func TestLoadStavrobotSteer(t *testing.T) {
+	cases := map[string]struct {
+		value string
+		want  bool
+		valid bool
+	}{
+		"default": {"", false, true},
+		"false":   {"false", false, true},
+		"true":    {"true", true, true},
+		"invalid": {"yes", false, false},
+		"case":    {"TRUE", false, false},
+	}
+	for name, test := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("COLLOQUY_ADDRESS", "")
+			t.Setenv("COLLOQUY_ORIGIN", "")
+			t.Setenv("COLLOQUY_TURN_GRACE_MS", "")
+			t.Setenv("STAVROBOT_STEER", test.value)
+			config, err := Load(false)
+			if (err == nil) != test.valid {
+				t.Fatalf("Load(%q) error = %v", test.value, err)
+			}
+			if test.valid && config.StavrobotSteer != test.want {
+				t.Fatalf("StavrobotSteer = %t, want %t", config.StavrobotSteer, test.want)
+			}
+		})
+	}
+	t.Run("demo ignores setting", func(t *testing.T) {
+		t.Setenv("COLLOQUY_ADDRESS", "")
+		t.Setenv("COLLOQUY_ORIGIN", "")
+		t.Setenv("COLLOQUY_TURN_GRACE_MS", "")
+		t.Setenv("STAVROBOT_STEER", "invalid")
+		config, err := Load(true)
+		if err != nil || config.StavrobotSteer {
+			t.Fatalf("Load(true) = %t, %v", config.StavrobotSteer, err)
+		}
+	})
+}
+
 func TestLoadTurnGrace(t *testing.T) {
 	cases := []struct {
 		name  string
