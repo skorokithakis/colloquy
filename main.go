@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -54,7 +55,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	handler, err := newHandler(settings.Origin, services, settings.TurnGrace)
+	handler, err := newHandler(settings.Origin, settings.Token, services, settings.TurnGrace)
 	if err != nil {
 		return err
 	}
@@ -64,7 +65,8 @@ func run() error {
 	httpServer := &http.Server{
 		Addr:              settings.Address,
 		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: server.ReadTimeout,
+		ReadTimeout:       server.ReadTimeout,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	stopped := make(chan error, 1)
@@ -77,10 +79,27 @@ func run() error {
 		log.Print("demo mode: replies come from a local responder, not Stavrobot")
 	}
 	log.Printf("open %s", settings.Origin)
-	if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	listener, err := listen(settings.Address)
+	if err != nil {
+		return err
+	}
+	if err := httpServer.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return <-stopped
+}
+
+// listen pins a configured localhost address to the IPv4 loopback interface,
+// while COLLOQUY_ORIGIN keeps its localhost host for browser requests.
+func listen(address string) (net.Listener, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(host, "localhost") {
+		address = net.JoinHostPort("127.0.0.1", port)
+	}
+	return net.Listen("tcp", address)
 }
 
 type providers struct {
@@ -108,10 +127,10 @@ func newProviders(settings config.Config) (providers, error) {
 	return providers{recognizer, synthesizer, responder}, nil
 }
 
-func newHandler(origin string, services providers, turnGrace time.Duration) (http.Handler, error) {
+func newHandler(origin string, token config.Secret, services providers, turnGrace time.Duration) (http.Handler, error) {
 	assets, err := web.Assets()
 	if err != nil {
 		return nil, err
 	}
-	return server.New(origin, assets, session.New(services.recognizer, services.synthesizer, services.responder, turnGrace))
+	return server.New(origin, token, assets, session.New(services.recognizer, services.synthesizer, services.responder, turnGrace))
 }

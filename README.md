@@ -57,13 +57,72 @@ not start without the required ones.
 | `STAVROBOT_MODEL` | Optional. Model name to request. |
 | `COLLOQUY_ADDRESS` | Listen address. Default `127.0.0.1:8737`. |
 | `COLLOQUY_ORIGIN` | The one origin browsers may use. Default `http://` plus the address. Required if the address is not loopback. |
+| `COLLOQUY_TOKEN` | Required if the address is not loopback, optional on loopback. When set, 32 to 1024 visible ASCII characters without spaces; sessions authenticate even on loopback. |
 | `COLLOQUY_TURN_GRACE_MS` | Optional. Whole number of milliseconds a finalized spoken turn waits for resumed speech before it is submitted. Default `800`. `0` disables the hold. Negative, non-numeric or overflowing values stop the server from starting. |
 
 Requests must use the host in `COLLOQUY_ORIGIN`, so with the default you open
-`http://127.0.0.1:8737`, not `localhost`. There is no login: anyone who can reach
-the server can use the agent. To use another machine, put an authenticating TLS
-proxy in front that keeps the `Host` header, and set `COLLOQUY_ORIGIN` to its
-`https://` origin. Browsers only allow the microphone on HTTPS or loopback.
+`http://127.0.0.1:8737`, not `localhost`. A `localhost` listen address is pinned
+to the IPv4 loopback interface while still using `localhost` for the origin and
+`Host` check. With `COLLOQUY_TOKEN` set, the page asks for the token and keeps
+it in an HttpOnly, SameSite=Strict cookie that is Secure on HTTPS; a wrong token
+shows an alert reading "Incorrect token." A client can instead send
+`Authorization: Bearer <token>`. Changing the token invalidates existing
+cookies. On loopback without a token, there is no login, but requests still need
+the exact origin. The token is never put in URLs or logs. To use another
+machine, set `COLLOQUY_TOKEN`, put an authenticating TLS proxy in front that
+keeps the `Host` header, and set `COLLOQUY_ORIGIN` to its `https://` origin.
+Browsers only allow the microphone on HTTPS or loopback.
+
+## Deployment
+
+`Dockerfile` builds a static binary and runs it as a non-root user on Alpine
+with CA certificates. `compose.yaml` builds one service on the default bridge
+network, publishes it on `127.0.0.1:8737` by default and restarts it unless
+stopped. It mounts no volumes and sets `COLLOQUY_ADDRESS` to `0.0.0.0:8737`
+inside the container. Publish on another host address with
+`COLLOQUY_PUBLISH_ADDRESS`, for example `COLLOQUY_PUBLISH_ADDRESS=0.0.0.0`.
+The remaining settings, including the token, origin, providers and turn grace,
+come from the Compose environment, so a deployment needs at least:
+
+    COLLOQUY_TOKEN=<generated token>
+    COLLOQUY_ORIGIN=https://colloquy.example.com
+    SONIOX_API_KEY=<key>
+    SONIOX_VOICE=<voice>
+    STAVROBOT_URL=https://stavrobot.example.com/v1
+    STAVROBOT_API_KEY=<key>
+
+Generate a token with `openssl rand -hex 32`; any 32 to 1024 visible ASCII
+characters without spaces work. `COLLOQUY_ORIGIN` must be the public HTTPS
+origin browsers use. `SONIOX_REGION`, `STAVROBOT_MODEL` and
+`COLLOQUY_TURN_GRACE_MS` are optional. Compose refuses to start without the
+required settings, including `COLLOQUY_TOKEN`. Build and start it with
+`docker compose up -d --build`.
+
+For [Harbormaster](https://harbormaster.readthedocs.io/), put the settings in a
+file next to `harbormaster.yml`, outside the app repository, and point the app
+at it:
+
+    apps:
+      colloquy:
+        url: https://github.com/example/colloquy.git
+        branch: main
+        environment_file: secrets/colloquy.env
+
+`secrets/colloquy.env` is plain `KEY=value` lines with no comments, and the
+path is relative to the Harbormaster config file. Keep it out of version
+control and readable only by the owner. `compose.yaml` is found automatically in
+the repository root and needs no Harbormaster-managed volumes.
+
+Terminate HTTPS with a proxy that keeps the `Host` header and forwards
+WebSockets. For example, with [Caddy](https://caddyserver.com/):
+
+    colloquy.example.com {
+        reverse_proxy 127.0.0.1:8737
+    }
+
+Caddy keeps the incoming `Host` and proxies WebSockets, so setting
+`COLLOQUY_ORIGIN=https://colloquy.example.com` lets the browser log in and use
+the microphone over HTTPS.
 
 ## Steering
 
@@ -175,10 +234,22 @@ late corrections, lost acknowledgements, interruptions, turn grace, disconnects
 and cleanup, and the serialized queue in demo mode. They also cover failure
 recovery, dropping queued requests and held speech on stop, delayed recognition,
 noise, withdrawn continuations, recognition failure, zero grace, duplicate
-endpoints and config parsing. They check that every Stavrobot request sends the
-steering header and that `/stop` goes to Stavrobot as ordinary text. They do not
-run the page's JavaScript, and none of them talks to a real Stavrobot. The shared
-contracts are in [docs/contracts.md](docs/contracts.md).
+endpoints and config parsing. They also cover token startup rules, bearer and
+cookie authentication, login, origin checks, one session and token rotation.
+They check that every Stavrobot request sends the steering header and that
+`/stop` goes to Stavrobot as ordinary text. They do not run the page's
+JavaScript, and none of them talks to a real Stavrobot. The shared contracts are
+in [docs/contracts.md](docs/contracts.md).
+
+`checks/tools.py` drives the page in Chromium against a test-only server harness
+that runs the real demo server and login with local fake speech services and a
+synthetic microphone. It checks browser tool exchange, login, both tool
+commands, ordinary typed conversation, an interleaved-turn UI case, and that
+only assistant echoes are synthesized, without contacting Soniox, Stavrobot or a
+live microphone. It needs Go and Chromium, installed as below, and writes to
+`checks/output`:
+
+    checks/tools.py
 
 ## Live checks
 
@@ -235,3 +306,23 @@ A person still has to check, with real keys:
    press Stop. The correction changes the reply in progress, `/stop` is sent as
    ordinary text, and Stop ends the local session without asking Stavrobot to
    cancel the tool.
+
+## Client tools
+
+Before any input, the page declares two client tools that run in the browser:
+`get_current_time`, which returns the local date, time and time zone, and
+`get_window_size`, which returns the viewport width and height in pixels. The
+server forwards those declarations with every request to Stavrobot. When the
+assistant calls one, the call appears on the page before the reply ends as a
+compact Tool entry, and the page runs it and returns the result; the assistant
+then continues in a new turn with the result. Only the assistant's reply is
+spoken, and a tool call or result does not add a duplicate user message. Text
+alongside a tool call is still shown and spoken as usual. The server never runs
+browser tools or waits for their results, and replies end normally if no result
+arrives. Invalid, incomplete, duplicate or stale results are rejected with a
+session error and do not send a turn.
+
+In demo mode, type `tool get_current_time` or `tool get_window_size` to simulate
+a call to a declared tool with no arguments. The next reply echoes the result
+from the browser. A tool that was not declared is never called; the message is
+just echoed like any other.

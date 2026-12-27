@@ -6,16 +6,36 @@ import {SpeechDetector} from "./speech-detector.js";
 /**
  * @typedef {{type: "session.ready"}
  *   | {type: "transcript", data: {stable: string, provisional: string}}
- *   | {type: "turn.submitted", data: {turn: number, text: string, source: "speech" | "typed"}}
+ *   | {type: "turn.submitted", data: {turn: number, text: string, source: "speech" | "typed" | "tool"}}
  *   | {type: "reply.delta", data: {turn: number, text: string}}
+ *   | {type: "tool.calls", data: {turn: number, calls: Array<{id: string, name: string, arguments: string}>}}
  *   | {type: "reply.end", data: {turn: number}}
  *   | {type: "segment.start", data: {turn: number, segment: number, text: string}}
  *   | {type: "segment.end", data: {segment: number}}
  *   | {type: "playback.resume"}
  *   | {type: "playback.cancel", data: {throughSegment: number}}
  *   | {type: "error", data: {component: keyof typeof COMPONENTS, message: string}}} ServerMessage
- * @typedef {{submitted: number, reply: HTMLElement | null, element: HTMLElement, heardText: boolean, heardAudio: boolean}} Turn
+ * @typedef {{submitted: number, reply: HTMLElement | null, element: HTMLElement | null, heardText: boolean, heardAudio: boolean}} Turn
  */
+
+const TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "get_current_time",
+      description: "Get the local date, time and time zone.",
+      parameters: {type: "object", properties: {}, additionalProperties: false},
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_window_size",
+      description: "Get the viewport width and height in pixels.",
+      parameters: {type: "object", properties: {}, additionalProperties: false},
+    },
+  },
+];
 
 const COMPONENTS = {
   recognizer: "Speech recognition",
@@ -109,6 +129,50 @@ function followComposer(change) {
 function setInputEnabled(ready) {
   view.message.disabled = !ready;
   view.send.disabled = !ready;
+}
+
+/**
+ * @param {string} argumentsText
+ * @returns {boolean}
+ */
+function hasNoArguments(argumentsText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(argumentsText);
+  } catch {
+    return false;
+  }
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length === 0;
+}
+
+/** @returns {string} */
+function currentTime() {
+  const now = new Date();
+  const pad = (number) => String(number).padStart(2, "0");
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return `${date} ${time} (${timeZone})`;
+}
+
+/**
+ * Only the declared no-argument functions may run; anything else is reported
+ * as a result so that the pending batch is still answered.
+ *
+ * @param {{name: string, arguments: string}} call
+ * @returns {string}
+ */
+function runTool({name, arguments: argumentsText}) {
+  switch (name) {
+    case "get_current_time":
+      if (!hasNoArguments(argumentsText)) return "Invalid arguments.";
+      return currentTime();
+    case "get_window_size":
+      if (!hasNoArguments(argumentsText)) return "Invalid arguments.";
+      return `${window.innerWidth}x${window.innerHeight}`;
+    default:
+      return "Unsupported tool.";
+  }
 }
 
 /**
@@ -243,6 +307,7 @@ class Session {
   #receive(message) {
     switch (message.type) {
       case "session.ready":
+        this.#send("tools.declare", {tools: TOOLS});
         view.connection.textContent = "Connected";
         setInputEnabled(true);
         void this.#listen();
@@ -253,10 +318,14 @@ class Session {
       case "turn.submitted":
         this.#addTurn(message.data);
         break;
+      case "tool.calls":
+        this.#runTools(message.data.turn, message.data.calls);
+        break;
       case "reply.delta": {
         const turn = this.#turn(message.data.turn);
         followComposer(() => {
-          turn.reply ??= addSpeech(turn.element, "Assistant");
+          const element = this.#ensureTurnElement(turn);
+          turn.reply ??= addSpeech(element, "Assistant");
           turn.reply.textContent += message.data.text;
         });
         if (!turn.heardText) {
@@ -290,8 +359,12 @@ class Session {
     }
   }
 
-  /** @param {{turn: number, text: string, source: "speech" | "typed"}} submitted */
+  /** @param {{turn: number, text: string, source: "speech" | "typed" | "tool"}} submitted */
   #addTurn({turn, text, source}) {
+    if (source === "tool") {
+      this.#turns.set(turn, {submitted: performance.now(), element: null, reply: null, heardText: false, heardAudio: false});
+      return;
+    }
     const element = document.createElement("li");
     addSpeech(element, "You").textContent = text;
     followComposer(() => view.conversation.append(element));
@@ -300,6 +373,49 @@ class Session {
     showTranscript("", "");
     if (this.#lastSpeech !== null) showElapsed(view.timing.turn, this.#lastSpeech);
     this.#lastSpeech = null;
+  }
+
+  /** @param {number} turnIdentifier @param {Array<{id: string, name: string, arguments: string}>} calls */
+  #runTools(turnIdentifier, calls) {
+    const turn = this.#turn(turnIdentifier);
+    const entry = document.createElement("div");
+    entry.className = "tool";
+    const label = document.createElement("p");
+    label.className = "speaker";
+    label.textContent = "Tool";
+    entry.append(label);
+    const lines = calls.map((call) => {
+      const line = document.createElement("p");
+      line.className = "tool-line";
+      const name = document.createElement("span");
+      name.className = "tool-name";
+      name.textContent = call.name;
+      const result = document.createElement("span");
+      result.className = "tool-result";
+      line.append(name, ": ", result);
+      entry.append(line);
+      return result;
+    });
+    followComposer(() => {
+      this.#ensureTurnElement(turn).append(entry);
+    });
+    const results = calls.map((call, index) => {
+      const content = runTool(call);
+      followComposer(() => {
+        lines[index].textContent = content;
+      });
+      return {id: call.id, content};
+    });
+    if (results.length > 0) this.#send("tool.results", {results});
+  }
+
+  /** @param {Turn} turn */
+  #ensureTurnElement(turn) {
+    if (turn.element === null) {
+      turn.element = document.createElement("li");
+      view.conversation.append(turn.element);
+    }
+    return turn.element;
   }
 
   /** @param {number} identifier */

@@ -14,6 +14,9 @@ import (
 const (
 	defaultAddress   = "127.0.0.1:8737"
 	defaultTurnGrace = 800 * time.Millisecond
+	// MinimumTokenLength and MaximumTokenLength bound COLLOQUY_TOKEN in bytes.
+	MinimumTokenLength = 32
+	MaximumTokenLength = 1024
 )
 
 // Secret is a credential that redacts itself when formatted, logged or
@@ -29,6 +32,34 @@ func (s Secret) Format(state fmt.State, _ rune) { fmt.Fprint(state, "[redacted]"
 // MarshalText implements encoding.TextMarshaler for JSON and structured logs.
 func (s Secret) MarshalText() ([]byte, error) { return []byte("[redacted]"), nil }
 
+// ValidateToken checks a configured session token, which must be 32 to 1024
+// visible ASCII characters without spaces so that both a form and a bearer
+// header can submit it. An empty token is left to the caller to allow only on
+// loopback.
+func ValidateToken(token Secret) error {
+	if token == "" {
+		return nil
+	}
+	value := token.Reveal()
+	if len(value) < MinimumTokenLength || len(value) > MaximumTokenLength {
+		return fmt.Errorf("COLLOQUY_TOKEN must be %d to %d visible ASCII characters without spaces", MinimumTokenLength, MaximumTokenLength)
+	}
+	for index := 0; index < len(value); index++ {
+		if value[index] < '!' || value[index] > '~' {
+			return fmt.Errorf("COLLOQUY_TOKEN must be %d to %d visible ASCII characters without spaces", MinimumTokenLength, MaximumTokenLength)
+		}
+	}
+	return nil
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // Config holds the runtime settings. Provider settings are validated by the
 // adapters that use them.
 type Config struct {
@@ -37,6 +68,9 @@ type Config struct {
 	// Origin is the only web origin the browser may use, such as
 	// "http://127.0.0.1:8737".
 	Origin string
+	// Token authenticates sessions and browser login. Required off loopback,
+	// optional on loopback, and empty means loopback sessions need no token.
+	Token Secret
 	// TurnGrace is how long a finalized spoken phrase waits for resumed speech
 	// before it is submitted. Zero disables the wait.
 	TurnGrace time.Duration
@@ -60,6 +94,7 @@ func Load(demo bool) (Config, error) {
 	config := Config{
 		Address:      os.Getenv("COLLOQUY_ADDRESS"),
 		Origin:       os.Getenv("COLLOQUY_ORIGIN"),
+		Token:        Secret(os.Getenv("COLLOQUY_TOKEN")),
 		SonioxAPIKey: Secret(os.Getenv("SONIOX_API_KEY")),
 		SonioxVoice:  os.Getenv("SONIOX_VOICE"),
 		SonioxRegion: os.Getenv("SONIOX_REGION"),
@@ -82,8 +117,15 @@ func Load(demo bool) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("COLLOQUY_ADDRESS: %w", err)
 	}
+	loopback := isLoopback(host)
+	if err := ValidateToken(config.Token); err != nil {
+		return Config{}, err
+	}
+	if config.Token == "" && !loopback {
+		return Config{}, fmt.Errorf("COLLOQUY_TOKEN is required when COLLOQUY_ADDRESS is not loopback")
+	}
 	if config.Origin == "" {
-		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		if !loopback {
 			return Config{}, fmt.Errorf("COLLOQUY_ORIGIN is required when COLLOQUY_ADDRESS is not loopback")
 		}
 		config.Origin = "http://" + config.Address

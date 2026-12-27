@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,7 +30,10 @@ const maximumLineBytes = 1024 * 1024
 // take as long as it needs.
 const responseHeaderTimeout = 30 * time.Second
 
-var _ provider.Responder = (*Client)(nil)
+var (
+	_ provider.Responder        = (*Client)(nil)
+	_ provider.RequestResponder = (*Client)(nil)
+)
 
 // Client is a provider.Responder backed by Stavrobot.
 type Client struct {
@@ -67,24 +71,43 @@ func New(baseURL string, apiKey config.Secret, model string) (*Client, error) {
 }
 
 type message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string     `json:"role"`
+	Content    *string    `json:"content"`
+	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+}
+
+type toolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }
 
 type completionRequest struct {
-	Model    string    `json:"model,omitempty"`
-	Messages []message `json:"messages"`
-	Stream   bool      `json:"stream"`
+	Model    string                    `json:"model,omitempty"`
+	Messages []message                 `json:"messages"`
+	Tools    []provider.ToolDefinition `json:"tools,omitempty"`
+	Stream   bool                      `json:"stream"`
 }
 
-// Respond implements provider.Responder. Stavrobot keeps the conversation
-// history, so only the new message is sent. Errors omit everything the server
-// wrote, because they are logged. The session controller always uses
-// OpenSteering for Stavrobot, so this exists only to satisfy
-// provider.Responder; removing it would mean changing how the controller
-// receives its responder, which was not worth it.
+// Respond implements provider.Responder. The session controller uses
+// RespondRequest for Stavrobot, so this exists only to satisfy the older
+// interface and forwards text only.
 func (c *Client) Respond(ctx context.Context, text string, emit func(text string) error) error {
-	response, err := c.sendCompletion(ctx, text)
+	return c.RespondRequest(ctx, provider.Request{Text: text}, func(event provider.ResponseEvent) error {
+		if event.Text == "" {
+			return nil
+		}
+		return emit(event.Text)
+	})
+}
+
+// RespondRequest implements provider.RequestResponder.
+func (c *Client) RespondRequest(ctx context.Context, request provider.Request, emit func(provider.ResponseEvent) error) error {
+	response, err := c.sendCompletion(ctx, request)
 	if err != nil {
 		return err
 	}
@@ -100,11 +123,11 @@ type chunk struct {
 	ID      string    `json:"id"`
 	Error   *struct{} `json:"error"`
 	Choices []struct {
-		// Only content is decoded, so reasoning and tool calls can never be
-		// spoken.
+		// Reasoning is not decoded, so it can never be spoken or forwarded.
 		Delta struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
+			Role      string             `json:"role"`
+			Content   string             `json:"content"`
+			ToolCalls []streamedToolCall `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -115,12 +138,107 @@ type chunk struct {
 	} `json:"stavrobot"`
 }
 
-func (c *Client) sendCompletion(ctx context.Context, text string) (*http.Response, error) {
-	body, err := json.Marshal(completionRequest{
-		Model:    c.model,
-		Messages: []message{{Role: "user", Content: text}},
+type streamedToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type toolCallAccumulator struct {
+	calls map[int]*provider.ToolCall
+}
+
+func (a *toolCallAccumulator) add(deltas []streamedToolCall) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	if a.calls == nil {
+		a.calls = map[int]*provider.ToolCall{}
+	}
+	for _, delta := range deltas {
+		if delta.Index < 0 {
+			return errors.New("Stavrobot tool call index is invalid")
+		}
+		call := a.calls[delta.Index]
+		if call == nil {
+			call = &provider.ToolCall{}
+			a.calls[delta.Index] = call
+		}
+		if delta.ID != "" {
+			if call.ID != "" && call.ID != delta.ID {
+				return errors.New("Stavrobot tool call id changed")
+			}
+			call.ID = delta.ID
+		}
+		if delta.Function.Name != "" {
+			if call.Name != "" && call.Name != delta.Function.Name {
+				return errors.New("Stavrobot tool call name changed")
+			}
+			call.Name = delta.Function.Name
+		}
+		call.Arguments += delta.Function.Arguments
+	}
+	return nil
+}
+
+func (a *toolCallAccumulator) complete() ([]provider.ToolCall, error) {
+	if len(a.calls) == 0 {
+		return nil, nil
+	}
+	indices := make([]int, 0, len(a.calls))
+	for index := range a.calls {
+		indices = append(indices, index)
+	}
+	slices.Sort(indices)
+	calls := make([]provider.ToolCall, 0, len(indices))
+	seen := make(map[string]bool, len(indices))
+	for _, index := range indices {
+		call := *a.calls[index]
+		if call.ID == "" || call.Name == "" {
+			return nil, errors.New("Stavrobot tool call is incomplete")
+		}
+		if seen[call.ID] {
+			return nil, errors.New("Stavrobot reused a tool call id")
+		}
+		seen[call.ID] = true
+		calls = append(calls, call)
+	}
+	return calls, nil
+}
+
+func buildCompletionRequest(model string, request provider.Request) completionRequest {
+	messages := make([]message, 0, len(request.ToolResults)+1)
+	if len(request.ToolResults) > 0 {
+		calls := make([]toolCall, 0, len(request.ToolCalls))
+		for _, call := range request.ToolCalls {
+			converted := toolCall{ID: call.ID, Type: "function"}
+			converted.Function.Name = call.Name
+			converted.Function.Arguments = call.Arguments
+			calls = append(calls, converted)
+		}
+		messages = append(messages, message{Role: "assistant", ToolCalls: calls})
+		for _, result := range request.ToolResults {
+			content := result.Content
+			messages = append(messages, message{Role: "tool", Content: &content, ToolCallID: result.ID})
+		}
+	} else {
+		text := request.Text
+		messages = append(messages, message{Role: "user", Content: &text})
+	}
+	return completionRequest{
+		Model:    model,
+		Messages: messages,
+		Tools:    request.Tools,
 		Stream:   true,
-	})
+	}
+}
+
+func (c *Client) sendCompletion(ctx context.Context, turn provider.Request) (*http.Response, error) {
+	body, err := json.Marshal(buildCompletionRequest(c.model, turn))
 	if err != nil {
 		return nil, fmt.Errorf("encode Stavrobot request: %w", err)
 	}
@@ -202,11 +320,29 @@ func (c chunk) finishReason() string {
 	return ""
 }
 
+func completedToolCalls(accumulator *toolCallAccumulator, finishReason string) ([]provider.ToolCall, error) {
+	if finishReason != "stop" && finishReason != "tool_calls" {
+		return nil, errors.New("Stavrobot reply is incomplete")
+	}
+	if finishReason != "tool_calls" {
+		return nil, nil
+	}
+	calls, err := accumulator.complete()
+	if err != nil {
+		return nil, err
+	}
+	if len(calls) == 0 {
+		return nil, errors.New("Stavrobot reply had no tool calls")
+	}
+	return calls, nil
+}
+
 // readReply consumes a server-sent event stream. Comment lines, which Stavrobot
 // sends as keepalives, and fields other than data are ignored.
-func readReply(body io.Reader, emit func(text string) error) error {
+func readReply(body io.Reader, emit func(provider.ResponseEvent) error) error {
 	events := newSSEScanner(body)
 	finishReason := ""
+	var toolCalls toolCallAccumulator
 	for {
 		event, ok, err := events.next()
 		if err != nil {
@@ -216,8 +352,14 @@ func readReply(body io.Reader, emit func(text string) error) error {
 			return fmt.Errorf("Stavrobot reply ended early: %w", io.ErrUnexpectedEOF)
 		}
 		if event == "[DONE]" {
-			if finishReason != "stop" {
-				return errors.New("Stavrobot reply is incomplete")
+			calls, err := completedToolCalls(&toolCalls, finishReason)
+			if err != nil {
+				return err
+			}
+			if len(calls) > 0 {
+				if err := emit(provider.ResponseEvent{ToolCalls: calls}); err != nil {
+					return fmt.Errorf("deliver tool calls: %w", err)
+				}
 			}
 			return nil
 		}
@@ -229,8 +371,11 @@ func readReply(body io.Reader, emit func(text string) error) error {
 			continue
 		}
 		choice := decoded.Choices[0]
+		if err := toolCalls.add(choice.Delta.ToolCalls); err != nil {
+			return err
+		}
 		if choice.Delta.Content != "" {
-			if err := emit(choice.Delta.Content); err != nil {
+			if err := emit(provider.ResponseEvent{Text: choice.Delta.Content}); err != nil {
 				return fmt.Errorf("deliver reply text: %w", err)
 			}
 		}

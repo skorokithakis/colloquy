@@ -4,12 +4,44 @@ The Go definitions are authoritative:
 
 - `internal/protocol`: browser messages and `Connection`.
 - `internal/provider`: `Recognizer`, `Synthesizer`, `Responder` and, for
-  steering, `SteeringResponder` and `Steering`.
+  steering, `SteeringResponder` and `Steering`. Tool-capable responders also
+  implement `RequestResponder` and `RequestSteering`.
 - `internal/server`: `SessionFunc`, which runs one session over a `Connection`.
+
+## Authentication
+
+`COLLOQUY_TOKEN` is required when `COLLOQUY_ADDRESS` is not loopback, optional
+on loopback, and when set must be 32 to 1024 visible ASCII characters without
+spaces (`!` through `~`), so both a form and a bearer header can submit it. When
+set, sessions authenticate even on loopback. Every request must use the host in
+`COLLOQUY_ORIGIN`, as before. A `localhost` listen address is pinned to the IPv4
+loopback interface while `COLLOQUY_ORIGIN` keeps its `localhost` host.
+
+`GET /` serves the browser page when the token is unset or the request carries
+a valid cookie or bearer token. Otherwise it serves the token form. `POST
+/login` requires the exact `Origin` and a form field `token`. On success it sets
+the `colloquy_session` cookie, derived from the token with HMAC-SHA-256, with
+`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when `COLLOQUY_ORIGIN` is
+HTTPS, then redirects to `/`. A wrong token shows the form again with status
+401 and an accessible alert reading "Incorrect token." Rotating the token
+invalidates existing cookies. There is no logout or rate limiting. The token is
+never placed in a URL, log, or repository.
+
+`GET /session` decisions happen before the WebSocket upgrade:
+
+- Any present `Origin` must equal `COLLOQUY_ORIGIN`, including with a bearer.
+- A valid `Authorization: Bearer <token>` is accepted without `Origin`. An
+  invalid or malformed present `Authorization` is rejected with 401.
+- With no bearer, a valid cookie needs the exact `Origin`.
+- With no token configured, loopback sessions also need the exact `Origin`.
+- Mismatched origins are rejected with 403 before the upgrade. Only an
+  authenticated request can take the single session slot.
+
+Comparisons of tokens and cookies are constant time.
 
 ## Session
 
-The browser opens a WebSocket at `/session`. One connection is one session:
+The authenticated browser opens a WebSocket at `/session`. One connection is one session:
 starting opens it and stopping closes it. A second connection is closed with code
 1013 while a session is active. There is no reconnection or resumption.
 
@@ -39,6 +71,8 @@ Binary frames are mono signed 16-bit little-endian PCM:
 | `speech.started` | | Local detection fired; playback is already paused. |
 | `speech.ended` | | Local detection went quiet. Not a turn boundary. |
 | `playback.progress` | `segment`, `playedMilliseconds`, `finished` | Send when a segment starts, periodically, and when it finishes. |
+| `tools.declare` | `tools` | One optional list of OpenAI function tools, before any other input. |
+| `tool.results` | `results` | One batch of `{id, content}` results matching pending calls. |
 
 ### Server to browser
 
@@ -46,9 +80,10 @@ Binary frames are mono signed 16-bit little-endian PCM:
 |---|---|---|
 | `session.ready` | | Session accepted. |
 | `transcript` | `stable`, `provisional` | The whole current utterance; replaces the last one. |
-| `turn.submitted` | `turn`, `text`, `source` (`speech` or `typed`) | Transcript boundary: clear the live transcript if `source` is `speech`. |
+| `turn.submitted` | `turn`, `text`, `source` (`speech`, `typed` or `tool`) | Transcript boundary: clear the live transcript if `source` is `speech`. A `tool` turn has empty `text`. |
 | `reply.delta` | `turn`, `text` | Public assistant text to append. |
-| `reply.end` | `turn` | No more text for this turn, whether it succeeded, failed or was superseded by a steered correction. |
+| `tool.calls` | `turn`, `calls` | Tool calls `{id, name, arguments}` for the turn, with `arguments` a JSON string. Always before `reply.end`. |
+| `reply.end` | `turn` | No more text or tool calls for this turn, whether it succeeded, failed or was superseded by a steered correction. |
 | `segment.start` | `turn`, `segment`, `text` | Audio for this segment follows. |
 | `segment.end` | `segment` | All audio for this segment was sent. |
 | `playback.resume` | | Answers one `speech.started`. |
@@ -177,6 +212,39 @@ the right turn. Colloquy never sends a stop control request, and `/stop` is
 ordinary typed text. Interrupting stops speech and audio playback only, and Stop
 ends the session.
 
+## Client tools
+
+After `session.ready` and before any other input, the browser may send one
+`tools.declare` with `data.tools`, a list of OpenAI `type: "function"` tools.
+Each function needs a non-empty unique name. The session definitions are sent
+with every Stavrobot completion request, including ordinary turns and
+continuations; a client that never declares tools sends no `tools` field. A
+second declaration, a declaration after input, or an invalid declaration is
+reported as a `session` error and registers no tools.
+
+Streamed assistant text is shown and spoken normally. Streamed OpenAI
+`tool_calls` are collected by index, with fragments of `arguments` joined into
+the JSON string, and sent as one `tool.calls` message for the turn before
+`reply.end`. A tool call batch ends the reply without waiting for results, and
+the server never runs a tool, waits for results, reruns a request or requires
+results for ending tools. Text alongside a tool call still streams and speaks.
+
+The client owns execution. It sends one `tool.results` batch with one
+`{id, content}` per pending call from a `tool.calls` message, once. The batch
+must match the pending call ids exactly, with no missing, extra, duplicate or
+already-answered ids. Any invalid or stale batch is reported as a `session`
+error, leaves the pending calls intact and submits no turn. An accepted batch
+removes that pending batch and submits one new turn with source `tool` and empty
+text, in normal turn order, through the same steering and Stop handling as other
+turns. Its Stavrobot request has the session tools and messages containing the
+assistant `tool_calls` followed by one `role: "tool"` message per result
+(`tool_call_id` and `content`).
+
+In demo mode the command `tool <name>` calls the declared tool `<name>` with
+`{}` if it was declared and otherwise behaves like an ordinary message. A
+declared tool is never invoked implicitly. The continuation turn echoes the
+result contents as the assistant reply.
+
 ## Ownership
 
 | Work | Owns |
@@ -185,9 +253,11 @@ ends the session.
 | Soniox adapters | `internal/soniox/` |
 | Stavrobot client | `internal/stavrobot/` |
 | Demo responder | `internal/demo/` |
-| Turn controller | `internal/session/` |
+| Turn controller and client tool relay | `internal/session/`, `internal/protocol`, `internal/provider` |
+| Authentication | `internal/config`, `internal/server`, `web/static/login.html` |
 | Integration | `main.go`, `README.md` |
 
 Settings already exist in `internal/config`. The content security policy is
-`default-src 'self'`, so the client cannot use inline scripts or styles. A change
+`default-src 'self'; form-action 'self'; frame-ancestors 'none'`, so the client
+cannot use inline scripts or styles. A change
 to a contract affects all of the above and belongs in this document.

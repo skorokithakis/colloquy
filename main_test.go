@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"colloquy/internal/config"
+	"colloquy/internal/server"
 )
 
 const providerDetail = "private provider detail"
@@ -156,10 +158,12 @@ func startApplicationWith(t *testing.T, configure func(stavrobotURL string) (con
 
 	application := httptest.NewUnstartedServer(nil)
 	origin := "http://" + application.Listener.Addr().String()
-	application.Config.Handler, err = newHandler(origin, services, settings.TurnGrace)
+	application.Config.Handler, err = newHandler(origin, settings.Token, services, settings.TurnGrace)
 	if err != nil {
 		t.Fatal(err)
 	}
+	application.Config.ReadTimeout = server.ReadTimeout
+	application.Config.ReadHeaderTimeout = server.ReadTimeout
 	application.Start()
 	t.Cleanup(application.Close)
 	return s, origin
@@ -171,6 +175,7 @@ type frame struct {
 		Turn, Segment, ThroughSegment uint32
 		Text, Source                  string
 		Component, Message            string
+		Calls                         []struct{ ID, Name, Arguments string }
 	}
 }
 
@@ -274,6 +279,74 @@ func TestEmbeddedPage(t *testing.T) {
 	}
 }
 
+func TestTokenFromSettingsProtectsPageAndSession(t *testing.T) {
+	token := strings.Repeat("a", config.MinimumTokenLength)
+	_, origin := startApplicationWith(t, func(stavrobotURL string) (config.Config, error) {
+		return config.Config{
+			SonioxAPIKey:    "key",
+			SonioxVoice:     "voice",
+			StavrobotURL:    stavrobotURL,
+			StavrobotAPIKey: "key",
+			Token:           config.Secret(token),
+		}, nil
+	})
+	response, err := http.Get(origin + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `action="/login"`) {
+		t.Fatalf("page did not show login form: %s", body)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, response, err = websocket.Dial(ctx, origin+"/session", &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": {origin}},
+	})
+	if err == nil || response == nil || response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated dial = %v, response %v", err, response)
+	}
+
+	loginRequest, err := http.NewRequest(http.MethodPost, origin+"/login", strings.NewReader("token=wrong"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginRequest.Header.Set("Origin", origin)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	response, err = client.Do(loginRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), `role="alert"`) ||
+		!strings.Contains(string(body), "Incorrect token.") || strings.Contains(string(body), token) {
+		t.Fatalf("failed login = %d %s", response.StatusCode, body)
+	}
+}
+
+func TestListenPinsLocalhostToLoopback(t *testing.T) {
+	listener, err := listen("localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	address, ok := listener.Addr().(*net.TCPAddr)
+	if !ok || !address.IP.IsLoopback() {
+		t.Fatalf("localhost listened on %v", listener.Addr())
+	}
+}
+
 func TestTypedSpokenAndCorrectedTurns(t *testing.T) {
 	s, origin := startApplication(t)
 	b := connect(t, origin)
@@ -339,6 +412,7 @@ func TestDemoModeNeverCallsStavrobot(t *testing.T) {
 		t.Setenv("SONIOX_REGION", "")
 		t.Setenv("COLLOQUY_ADDRESS", "")
 		t.Setenv("COLLOQUY_ORIGIN", "")
+		t.Setenv("COLLOQUY_TOKEN", "")
 		t.Setenv("STAVROBOT_URL", stavrobotURL)
 		t.Setenv("STAVROBOT_API_KEY", "key")
 		return loadSettings([]string{"--demo"})
@@ -391,6 +465,7 @@ func TestSteeringAlwaysOnFromSettings(t *testing.T) {
 		t.Setenv("SONIOX_REGION", "")
 		t.Setenv("COLLOQUY_ADDRESS", "")
 		t.Setenv("COLLOQUY_ORIGIN", "")
+		t.Setenv("COLLOQUY_TOKEN", "")
 		t.Setenv("STAVROBOT_URL", stavrobotURL)
 		t.Setenv("STAVROBOT_API_KEY", "key")
 		return loadSettings(nil)

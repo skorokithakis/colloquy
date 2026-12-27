@@ -1,0 +1,15 @@
+*
+!go.mod
+!go.sum
+!main.go
+!internal/**/*.go
+!web/web.go
+!web/static/**/*.html
+!web/static/**/*.js
+!web/static/**/*.css
+!web/static/**/*.svg
+**/*_test.go
+**/.env
+**/.env.*
+**/*.env
+**/.envrc

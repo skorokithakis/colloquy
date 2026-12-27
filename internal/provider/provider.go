@@ -2,7 +2,10 @@
 // docs/contracts.md describes their meaning.
 package provider
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
 
 // Recognizer turns speech into text.
 type Recognizer interface {
@@ -64,6 +67,8 @@ const (
 	// SteeringSteered reports that Request was steered into Target's stream and
 	// produces no reply text itself.
 	SteeringSteered
+	// SteeringToolCalls reports a complete batch of client tool calls for Request.
+	SteeringToolCalls
 )
 
 // SteeringEvent is one thing a steering responder reports to the controller.
@@ -76,6 +81,8 @@ type SteeringEvent struct {
 	// that receives the reply for Steered.
 	Target uint32
 	Text   string
+	// ToolCalls is the complete batch for SteeringToolCalls.
+	ToolCalls []ToolCall
 }
 
 // Steering is one session's view of a steerable responder. It maps the
@@ -91,4 +98,64 @@ type Steering interface {
 type SteeringResponder interface {
 	// OpenSteering returns a session, or nil when steering is disabled.
 	OpenSteering() Steering
+}
+
+// FunctionDefinition is the function member of an OpenAI function tool.
+type FunctionDefinition struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+// ToolDefinition is one OpenAI function tool declared by the browser.
+type ToolDefinition struct {
+	Type     string             `json:"type"`
+	Function FunctionDefinition `json:"function"`
+}
+
+// ToolCall is one tool call requested by the assistant.
+type ToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// ToolResult is the client's result for one tool call.
+type ToolResult struct {
+	ID      string `json:"id"`
+	Content string `json:"content"`
+}
+
+// Request is one assistant turn. A normal turn carries Text; a tool continuation
+// carries the assistant's ToolCalls and the client's ToolResults. Tools are the
+// browser's declarations for the session and are sent on every request.
+type Request struct {
+	Text        string
+	Tools       []ToolDefinition
+	ToolCalls   []ToolCall
+	ToolResults []ToolResult
+}
+
+// ResponseEvent is one increment from a tool-capable Responder. Text is public
+// reply text; ToolCalls is a complete batch of client tool calls. They may be
+// emitted separately, with any text before the calls.
+type ResponseEvent struct {
+	Text      string
+	ToolCalls []ToolCall
+}
+
+// RequestResponder is a Responder that accepts session tools and tool results.
+type RequestResponder interface {
+	// RespondRequest submits request exactly once, without retrying. It calls
+	// emit in stream order with reply text increments and any complete tool call
+	// batch before returning. It returns nil only when the reply completed.
+	RespondRequest(ctx context.Context, request Request, emit func(ResponseEvent) error) error
+}
+
+// RequestSteering is a Steering that accepts session tools and tool results.
+type RequestSteering interface {
+	// RespondRequest submits request for the controller's turn exactly once,
+	// without retrying. Events are in stream order. SteeringToolCalls uses
+	// Request for the turn that receives the calls.
+	RespondRequest(ctx context.Context, request uint32, turn Request, emit func(SteeringEvent) error) error
 }

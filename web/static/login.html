@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Colloquy</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Colloquy</h1>
+  </header>
+  <main>
+    {{if .IncorrectToken}}<p id="login-error" class="error" role="alert">Incorrect token.</p>{{end}}
+    <form id="login" method="post" action="/login">
+      <label for="token">Token</label>
+      <input id="token" name="token" type="password" autocomplete="off" required{{if .IncorrectToken}} aria-invalid="true" aria-describedby="login-error"{{end}}>
+      <button type="submit">Log in</button>
+    </form>
+  </main>
+</body>
+</html>

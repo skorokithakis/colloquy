@@ -5,8 +5,10 @@ package demo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -17,11 +19,15 @@ import (
 // while its first sentences play.
 const wordInterval = 150 * time.Millisecond
 
-var _ provider.Responder = (*Responder)(nil)
+var (
+	_ provider.Responder        = (*Responder)(nil)
+	_ provider.RequestResponder = (*Responder)(nil)
+)
 
 // Responder is a provider.Responder that answers by itself.
 type Responder struct {
 	interval time.Duration
+	nextCall atomic.Uint64
 }
 
 // New returns a responder that streams its replies one word at a time.
@@ -47,22 +53,74 @@ var greek = script{
 
 // Respond implements provider.Responder.
 func (r *Responder) Respond(ctx context.Context, message string, emit func(text string) error) error {
+	return r.RespondRequest(ctx, provider.Request{Text: message}, func(event provider.ResponseEvent) error {
+		if event.Text == "" {
+			return nil
+		}
+		return emit(event.Text)
+	})
+}
+
+// RespondRequest implements provider.RequestResponder.
+func (r *Responder) RespondRequest(ctx context.Context, request provider.Request, emit func(provider.ResponseEvent) error) error {
+	if len(request.ToolResults) > 0 {
+		contents := make([]string, 0, len(request.ToolResults))
+		for _, result := range request.ToolResults {
+			contents = append(contents, result.Content)
+		}
+		return r.stream(ctx, strings.Join(contents, "\n"), func(text string) error {
+			return emit(provider.ResponseEvent{Text: text})
+		})
+	}
+	if name, ok := toolCommand(request.Text); ok && declaredTool(request.Tools, name) {
+		call := provider.ToolCall{
+			ID:        fmt.Sprintf("call_%d", r.nextCall.Add(1)),
+			Name:      name,
+			Arguments: "{}",
+		}
+		return emit(provider.ResponseEvent{ToolCalls: []provider.ToolCall{call}})
+	}
+	message := request.Text
 	replies := english
 	if mainlyGreek(message) {
 		replies = greek
 	}
 	words := keywords(message)
+	emitText := func(text string) error {
+		return emit(provider.ResponseEvent{Text: text})
+	}
 	switch {
 	case slices.Contains(words, "fail") || slices.Contains(words, "αποτυχια"):
-		if err := r.stream(ctx, replies.failure, emit); err != nil {
+		if err := r.stream(ctx, replies.failure, emitText); err != nil {
 			return err
 		}
 		return errors.New("demo failure requested by the message")
 	case slices.Contains(words, "story") || slices.Contains(words, "ιστορια"):
-		return r.stream(ctx, replies.story, emit)
+		return r.stream(ctx, replies.story, emitText)
 	default:
-		return r.stream(ctx, replies.echo+message, emit)
+		return r.stream(ctx, replies.echo+message, emitText)
 	}
+}
+
+func toolCommand(message string) (string, bool) {
+	fields := strings.Fields(message)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "tool") {
+		return "", false
+	}
+	name := strings.Trim(fields[1], ".,!?;:")
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+func declaredTool(tools []provider.ToolDefinition, name string) bool {
+	for _, tool := range tools {
+		if tool.Function.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Responder) stream(ctx context.Context, text string, emit func(text string) error) error {

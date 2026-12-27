@@ -2,3 +2,7 @@
 .tickets/
 checks/cache/
 checks/output/
+.env
+.env.*
+*.env
+.envrc

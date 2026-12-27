@@ -4,6 +4,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 	"strings"
@@ -74,6 +75,7 @@ func newSessionFunc(recognizer provider.Recognizer, synthesizer provider.Synthes
 			steerStreams:      map[uint32]*steerStream{},
 			turnStream:        map[uint32]uint32{},
 			orphaned:          map[uint32]error{},
+			seenToolCallIDs:   map[string]bool{},
 			interruption:      stoppedTimer(),
 			pause:             stoppedTimer(),
 			pendingTimer:      stoppedTimer(),
@@ -112,8 +114,12 @@ type phrase struct {
 }
 
 type queuedResponse struct {
-	turn uint32
-	text string
+	turn    uint32
+	request provider.Request
+}
+
+type toolBatch struct {
+	calls []provider.ToolCall
 }
 
 type steerStream struct {
@@ -173,6 +179,12 @@ type controller struct {
 	speaking      *synthesis
 	segment       uint32
 	unplayed      map[uint32]uint32 // Segment to the turn that owns it.
+
+	tools              []provider.ToolDefinition
+	toolsDeclared      bool
+	inputSeen          bool
+	seenToolCallIDs    map[string]bool
+	pendingToolBatches []toolBatch
 
 	// Steering state is used only when the responder supports it.
 	steering     provider.Steering
@@ -263,15 +275,18 @@ func (c *controller) receive() {
 func (c *controller) handle(message protocol.ClientMessage) error {
 	switch message := message.(type) {
 	case protocol.Microphone:
+		c.inputSeen = true
 		return c.hear(message.PCM)
 	case protocol.TextInput:
 		if text := strings.TrimSpace(message.Text); text != "" {
+			c.inputSeen = true
 			if err := c.flushPending(); err != nil {
 				return err
 			}
 			return c.submit(text, protocol.Typed)
 		}
 	case protocol.SpeechStarted:
+		c.inputSeen = true
 		c.unanswered++
 		c.heardSinceTurn = true
 		c.userSpeaking, c.confirmed = true, false
@@ -281,6 +296,7 @@ func (c *controller) handle(message protocol.ClientMessage) error {
 		}
 		c.resumes++
 	case protocol.SpeechEnded:
+		c.inputSeen = true
 		c.userSpeaking = false
 		if c.continuing() {
 			c.armContinuation(c.timing.quietGrace)
@@ -295,8 +311,85 @@ func (c *controller) handle(message protocol.ClientMessage) error {
 		if message.Finished {
 			delete(c.unplayed, message.Segment)
 		}
+	case protocol.ToolsDeclare:
+		return c.declareTools(message)
+	case protocol.ToolResults:
+		c.inputSeen = true
+		if message.Malformed {
+			return c.rejectToolResults(errors.New("tool results are malformed"))
+		}
+		return c.acceptToolResults(message)
 	}
 	return nil
+}
+
+func (c *controller) declareTools(message protocol.ToolsDeclare) error {
+	if c.toolsDeclared || c.inputSeen {
+		return c.fail(protocol.Session, "Tools can only be declared once, before input.", errors.New("tool declaration out of order"))
+	}
+	seen := make(map[string]bool, len(message.Tools))
+	for _, tool := range message.Tools {
+		if tool.Type != "function" {
+			return c.fail(protocol.Session, "The tool declaration is invalid.", errors.New("tool type is not function"))
+		}
+		if strings.TrimSpace(tool.Function.Name) == "" {
+			return c.fail(protocol.Session, "The tool declaration is invalid.", errors.New("tool name is empty"))
+		}
+		if seen[tool.Function.Name] {
+			return c.fail(protocol.Session, "The tool declaration is invalid.", errors.New("duplicate tool name"))
+		}
+		seen[tool.Function.Name] = true
+	}
+	c.tools = slices.Clone(message.Tools)
+	c.toolsDeclared = true
+	return nil
+}
+
+func (c *controller) acceptToolResults(message protocol.ToolResults) error {
+	if len(message.Results) == 0 {
+		return c.rejectToolResults(errors.New("tool results are empty"))
+	}
+	contents := make(map[string]string, len(message.Results))
+	for _, result := range message.Results {
+		if result.ID == "" {
+			return c.rejectToolResults(errors.New("tool result has no call id"))
+		}
+		if _, found := contents[result.ID]; found {
+			return c.rejectToolResults(errors.New("duplicate tool result id"))
+		}
+		contents[result.ID] = result.Content
+	}
+	index := -1
+	for candidate, batch := range c.pendingToolBatches {
+		if len(batch.calls) != len(contents) {
+			continue
+		}
+		matched := true
+		for _, call := range batch.calls {
+			if _, found := contents[call.ID]; !found {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			index = candidate
+			break
+		}
+	}
+	if index < 0 {
+		return c.rejectToolResults(errors.New("tool results match no pending calls"))
+	}
+	batch := c.pendingToolBatches[index]
+	c.pendingToolBatches = slices.Delete(c.pendingToolBatches, index, index+1)
+	results := make([]provider.ToolResult, 0, len(batch.calls))
+	for _, call := range batch.calls {
+		results = append(results, provider.ToolResult{ID: call.ID, Content: contents[call.ID]})
+	}
+	return c.submitToolResults(batch.calls, results)
+}
+
+func (c *controller) rejectToolResults(cause error) error {
+	return c.fail(protocol.Session, "The tool results did not match the pending tool calls.", cause)
 }
 
 func (c *controller) hear(pcm []byte) error {
@@ -657,13 +750,28 @@ func (c *controller) submit(text string, source protocol.Source) error {
 	if err := c.interrupt(); err != nil {
 		return err
 	}
+	return c.submitTurn(source, text, provider.Request{
+		Text:  text,
+		Tools: slices.Clone(c.tools),
+	})
+}
+
+func (c *controller) submitToolResults(calls []provider.ToolCall, results []provider.ToolResult) error {
+	return c.submitTurn(protocol.Tool, "", provider.Request{
+		Tools:       slices.Clone(c.tools),
+		ToolCalls:   slices.Clone(calls),
+		ToolResults: slices.Clone(results),
+	})
+}
+
+func (c *controller) submitTurn(source protocol.Source, text string, request provider.Request) error {
 	c.turn++
 	turn := c.turn
 	if err := c.send(protocol.TurnSubmitted{Turn: turn, Text: text, Source: source}); err != nil {
 		return err
 	}
 	c.replies[turn] = &reply{}
-	c.responseQueue = append(c.responseQueue, queuedResponse{turn, text})
+	c.responseQueue = append(c.responseQueue, queuedResponse{turn: turn, request: request})
 	if c.steering != nil {
 		c.turnStream[turn] = turn
 		c.dispatchSteering()
@@ -677,17 +785,84 @@ func (c *controller) respondNext() {
 	if c.responding || len(c.responseQueue) == 0 || c.ctx.Err() != nil {
 		return
 	}
-	request := c.responseQueue[0]
+	response := c.responseQueue[0]
 	c.responseQueue = c.responseQueue[1:]
 	c.responding = true
-	turn, text := request.turn, request.text
 	c.start(func() {
-		err := c.responder.Respond(c.ctx, text, func(delta string) error {
-			return c.post(c.ctx, func() error { return c.extendReply(turn, delta) })
-		})
+		var err error
+		if extended, ok := c.responder.(provider.RequestResponder); ok {
+			err = extended.RespondRequest(c.ctx, response.request, func(event provider.ResponseEvent) error {
+				return c.post(c.ctx, func() error { return c.handleResponseEvent(response.turn, event) })
+			})
+		} else {
+			err = c.responder.Respond(c.ctx, response.request.Text, func(delta string) error {
+				return c.post(c.ctx, func() error { return c.extendReply(response.turn, delta) })
+			})
+		}
 		// A failed post means the session is already ending.
-		_ = c.post(c.ctx, func() error { return c.finishResponse(turn, err) })
+		_ = c.post(c.ctx, func() error { return c.finishResponse(response.turn, err) })
 	})
+}
+
+func (c *controller) handleResponseEvent(turn uint32, event provider.ResponseEvent) error {
+	if event.Text != "" {
+		if err := c.extendReply(turn, event.Text); err != nil {
+			return err
+		}
+	}
+	if len(event.ToolCalls) > 0 {
+		return c.reportToolCalls(turn, event.ToolCalls)
+	}
+	return nil
+}
+
+func (c *controller) reportToolCalls(turn uint32, calls []provider.ToolCall) error {
+	if len(calls) == 0 {
+		return nil
+	}
+	reply := c.replies[turn]
+	if reply == nil {
+		return nil
+	}
+	copied := slices.Clone(calls)
+	if err := c.validateToolCalls(copied); err != nil {
+		return c.fail(protocol.Responder, replyFailureMessage, err)
+	}
+	if !reply.muted && reply.unspoken != "" {
+		if err := c.queue(turn, reply, reply.unspoken); err != nil {
+			return err
+		}
+		reply.unspoken = ""
+	}
+	if err := c.send(protocol.ToolCalls{Turn: turn, Calls: copied}); err != nil {
+		return err
+	}
+	for _, call := range copied {
+		c.seenToolCallIDs[call.ID] = true
+	}
+	c.pendingToolBatches = append(c.pendingToolBatches, toolBatch{calls: copied})
+	return nil
+}
+
+func (c *controller) validateToolCalls(calls []provider.ToolCall) error {
+	declared := make(map[string]bool, len(c.tools))
+	for _, tool := range c.tools {
+		declared[tool.Function.Name] = true
+	}
+	seen := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		if strings.TrimSpace(call.ID) == "" {
+			return errors.New("provider tool call has no id")
+		}
+		if !declared[call.Name] {
+			return errors.New("provider called an undeclared tool")
+		}
+		if seen[call.ID] || c.seenToolCallIDs[call.ID] {
+			return errors.New("provider reused a tool call id")
+		}
+		seen[call.ID] = true
+	}
+	return nil
 }
 
 func (c *controller) finishResponse(turn uint32, err error) error {
@@ -703,31 +878,38 @@ func (c *controller) dispatchSteering() {
 	if c.steering == nil || c.startingTurn != 0 || len(c.responseQueue) == 0 || c.ctx.Err() != nil {
 		return
 	}
-	request := c.responseQueue[0]
+	response := c.responseQueue[0]
 	c.responseQueue = c.responseQueue[1:]
 	streamContext, cancel := context.WithCancel(c.ctx)
 	correction := false
 	for _, other := range c.steerStreams {
-		if other.request < request.turn && !other.steeredAck {
+		if other.request < response.turn && !other.steeredAck {
 			correction = true
 			break
 		}
 	}
 	stream := &steerStream{
-		request:    request.turn,
-		routed:     request.turn,
+		request:    response.turn,
+		routed:     response.turn,
 		correction: correction,
 		confirmed:  !correction,
 	}
-	c.steerStreams[request.turn] = stream
-	c.turnStream[request.turn] = request.turn
-	c.startingTurn = request.turn
+	c.steerStreams[response.turn] = stream
+	c.turnStream[response.turn] = response.turn
+	c.startingTurn = response.turn
 	c.start(func() {
 		defer cancel()
-		err := c.steering.Respond(streamContext, request.turn, request.text, func(event provider.SteeringEvent) error {
-			return c.post(c.ctx, func() error { return c.handleSteeringEvent(request.turn, event) })
-		})
-		_ = c.post(c.ctx, func() error { return c.finishSteering(request.turn, err) })
+		var err error
+		if extended, ok := c.steering.(provider.RequestSteering); ok {
+			err = extended.RespondRequest(streamContext, response.turn, response.request, func(event provider.SteeringEvent) error {
+				return c.post(c.ctx, func() error { return c.handleSteeringEvent(response.turn, event) })
+			})
+		} else {
+			err = c.steering.Respond(streamContext, response.turn, response.request.Text, func(event provider.SteeringEvent) error {
+				return c.post(c.ctx, func() error { return c.handleSteeringEvent(response.turn, event) })
+			})
+		}
+		_ = c.post(c.ctx, func() error { return c.finishSteering(response.turn, err) })
 	})
 }
 
@@ -752,6 +934,14 @@ func (c *controller) handleSteeringEvent(request uint32, event provider.Steering
 			return nil
 		}
 		return c.extendReply(event.Request, event.Text)
+	case provider.SteeringToolCalls:
+		if event.Request == request {
+			stream.confirmed = true
+		}
+		if c.replies[event.Request] == nil {
+			return nil
+		}
+		return c.reportToolCalls(event.Request, event.ToolCalls)
 	case provider.SteeringApplied:
 		stream.confirmed = true
 		if stream.routed != event.Target {

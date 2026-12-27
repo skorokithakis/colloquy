@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -144,7 +145,7 @@ func TestSteeringMarkerBeforeCorrectionID(t *testing.T) {
 		t.Fatalf("first events = %+v", firstEvents)
 	}
 	for index, want := range wantFirst {
-		if firstEvents[index] != want {
+		if !reflect.DeepEqual(firstEvents[index], want) {
 			t.Fatalf("first event %d = %+v, want %+v", index, firstEvents[index], want)
 		}
 	}
@@ -157,7 +158,7 @@ func TestSteeringMarkerBeforeCorrectionID(t *testing.T) {
 		t.Fatalf("second events = %+v", secondEvents)
 	}
 	for index, want := range wantSecond {
-		if secondEvents[index] != want {
+		if !reflect.DeepEqual(secondEvents[index], want) {
 			t.Fatalf("second event %d = %+v, want %+v", index, secondEvents[index], want)
 		}
 	}
@@ -220,7 +221,7 @@ func TestSteeringMarkerAfterCorrectionDied(t *testing.T) {
 		t.Fatalf("events = %+v", events)
 	}
 	for index, expected := range want {
-		if events[index] != expected {
+		if !reflect.DeepEqual(events[index], expected) {
 			t.Fatalf("event %d = %+v, want %+v", index, events[index], expected)
 		}
 	}
@@ -273,7 +274,7 @@ func TestSteeringLateCorrectionGetsOwnReply(t *testing.T) {
 		t.Fatalf("first events = %+v", got)
 	}
 	for index, want := range wantFirst {
-		if got[index] != want {
+		if !reflect.DeepEqual(got[index], want) {
 			t.Fatalf("first event %d = %+v, want %+v", index, got[index], want)
 		}
 	}
@@ -286,7 +287,7 @@ func TestSteeringLateCorrectionGetsOwnReply(t *testing.T) {
 		t.Fatalf("second events = %+v", got)
 	}
 	for index, want := range wantSecond {
-		if got[index] != want {
+		if !reflect.DeepEqual(got[index], want) {
 			t.Fatalf("second event %d = %+v, want %+v", index, got[index], want)
 		}
 	}

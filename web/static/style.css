@@ -73,8 +73,13 @@ ol {
   padding: 0;
 }
 
-#errors {
+#errors,
+.error {
   color: var(--error);
+}
+
+#login .error {
+  margin-top: 0;
 }
 
 #conversation li {
@@ -95,13 +100,34 @@ ol {
   white-space: pre-wrap;
 }
 
-#composer {
+.tool-line {
+  margin-top: 0;
+  font-size: 0.875rem;
+}
+
+.tool-line:not(:last-child) {
+  margin-bottom: 0.25rem;
+}
+
+.tool-name {
+  color: var(--muted);
+}
+
+#composer,
+#login {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin: var(--space) 0;
 }
 
-#message {
+#login label {
+  flex-basis: 100%;
+  color: var(--muted);
+}
+
+#message,
+#token {
   flex: 1;
   min-width: 0;
 }

@@ -2,10 +2,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"html/template"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,12 +17,16 @@ import (
 
 	"github.com/coder/websocket"
 
+	"colloquy/internal/config"
 	"colloquy/internal/protocol"
 )
 
 const (
 	maximumFrameBytes = 64 * 1024
-	pingInterval      = 15 * time.Second
+	maximumLoginBytes = 4 * 1024
+	// ReadTimeout bounds reading an HTTP request, including its body.
+	ReadTimeout  = 5 * time.Second
+	pingInterval = 15 * time.Second
 )
 
 // SessionFunc runs one browser session until it disconnects or ctx ends. It
@@ -26,20 +34,64 @@ const (
 type SessionFunc func(ctx context.Context, connection protocol.Connection) error
 
 // New returns the handler for the application. origin is a validated
-// scheme://host[:port]; only one session may be active at a time.
-func New(origin string, assets fs.FS, session SessionFunc) (http.Handler, error) {
+// scheme://host[:port]; token authenticates sessions when nonempty; only one
+// session may be active at a time.
+func New(origin string, token config.Secret, assets fs.FS, session SessionFunc) (http.Handler, error) {
 	parsed, err := url.Parse(origin)
 	if err != nil {
 		return nil, fmt.Errorf("parse origin: %w", err)
 	}
+	if err := config.ValidateToken(token); err != nil {
+		return nil, err
+	}
+	auth := newAuthorization(origin, token, parsed.Scheme == "https")
 
 	active := make(chan struct{}, 1)
+	files := http.FileServerFS(assets)
 	mux := http.NewServeMux()
-	mux.Handle("GET /", http.FileServerFS(assets))
-	mux.HandleFunc("GET /session", func(writer http.ResponseWriter, request *http.Request) {
-		// The library accepts requests without an Origin header, so compare it here.
-		if request.Header.Get("Origin") != origin {
+	mux.HandleFunc("GET /{$}", func(writer http.ResponseWriter, request *http.Request) {
+		if auth.pageAllowed(request) {
+			files.ServeHTTP(writer, request)
+			return
+		}
+		serveLogin(writer, assets, http.StatusOK, false)
+	})
+	mux.Handle("GET /", files)
+	mux.HandleFunc("POST /login", func(writer http.ResponseWriter, request *http.Request) {
+		present, exact := auth.originExact(request)
+		if !present || !exact {
 			http.Error(writer, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if auth.token == "" {
+			http.Error(writer, "not found", http.StatusNotFound)
+			return
+		}
+		request.Body = http.MaxBytesReader(writer, request.Body, maximumLoginBytes)
+		if err := request.ParseForm(); err != nil {
+			var netError net.Error
+			if errors.As(err, &netError) && netError.Timeout() {
+				http.Error(writer, "request timeout", http.StatusRequestTimeout)
+				return
+			}
+			http.Error(writer, "bad request", http.StatusBadRequest)
+			return
+		}
+		if !constantTimeEqual(request.PostForm.Get("token"), auth.token) {
+			serveLogin(writer, assets, http.StatusUnauthorized, true)
+			return
+		}
+		auth.setSessionCookie(writer)
+		http.Redirect(writer, request, "/", http.StatusSeeOther)
+	})
+	mux.HandleFunc("GET /session", func(writer http.ResponseWriter, request *http.Request) {
+		switch auth.sessionStatus(request) {
+		case http.StatusForbidden:
+			http.Error(writer, "forbidden origin", http.StatusForbidden)
+			return
+		case http.StatusUnauthorized:
+			writer.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(writer, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		socket, err := websocket.Accept(writer, request, nil)
@@ -61,17 +113,49 @@ func New(origin string, assets fs.FS, session SessionFunc) (http.Handler, error)
 	})
 
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		// Bound request reads even when the caller's HTTP server has no read
+		// timeout. WebSocket upgrades clear HTTP deadlines when they hijack.
+		controller := http.NewResponseController(writer)
+		if err := controller.SetReadDeadline(time.Now().Add(ReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			log.Printf("request deadline: %v", err)
+			http.Error(writer, "server unavailable", http.StatusInternalServerError)
+			return
+		}
 		// Without this, DNS rebinding lets another site reach a loopback server.
 		if !strings.EqualFold(request.Host, parsed.Host) {
 			http.Error(writer, "open "+origin+" instead", http.StatusMisdirectedRequest)
 			return
 		}
 		header := writer.Header()
-		header.Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		header.Set("Content-Security-Policy", "default-src 'self'; form-action 'self'; frame-ancestors 'none'")
 		header.Set("X-Content-Type-Options", "nosniff")
 		header.Set("Cache-Control", "no-store")
 		mux.ServeHTTP(writer, request)
 	}), nil
+}
+
+func serveLogin(writer http.ResponseWriter, assets fs.FS, status int, incorrectToken bool) {
+	content, err := fs.ReadFile(assets, "login.html")
+	if err != nil {
+		log.Printf("login page: %v", err)
+		http.Error(writer, "login page unavailable", http.StatusInternalServerError)
+		return
+	}
+	page, err := template.New("login").Parse(string(content))
+	if err != nil {
+		log.Printf("login page: %v", err)
+		http.Error(writer, "login page unavailable", http.StatusInternalServerError)
+		return
+	}
+	var body bytes.Buffer
+	if err := page.Execute(&body, struct{ IncorrectToken bool }{incorrectToken}); err != nil {
+		log.Printf("login page: %v", err)
+		http.Error(writer, "login page unavailable", http.StatusInternalServerError)
+		return
+	}
+	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	writer.WriteHeader(status)
+	writer.Write(body.Bytes())
 }
 
 func serve(parent context.Context, socket *websocket.Conn, session SessionFunc) {

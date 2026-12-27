@@ -13,6 +13,7 @@ import (
 var (
 	_ provider.SteeringResponder = (*Client)(nil)
 	_ provider.Steering          = (*steeringSession)(nil)
+	_ provider.RequestSteering   = (*steeringSession)(nil)
 )
 
 // OpenSteering returns a steering session.
@@ -89,6 +90,11 @@ func (s *steeringSession) resolveID(ctx context.Context, id string) (uint32, err
 
 // Respond implements provider.Steering.
 func (s *steeringSession) Respond(ctx context.Context, request uint32, text string, emit func(provider.SteeringEvent) error) error {
+	return s.RespondRequest(ctx, request, provider.Request{Text: text}, emit)
+}
+
+// RespondRequest implements provider.RequestSteering.
+func (s *steeringSession) RespondRequest(ctx context.Context, request uint32, turn provider.Request, emit func(provider.SteeringEvent) error) error {
 	s.mu.Lock()
 	if _, found := s.active[request]; found {
 		s.mu.Unlock()
@@ -110,7 +116,7 @@ func (s *steeringSession) Respond(ctx context.Context, request uint32, text stri
 		s.mu.Unlock()
 	}()
 
-	response, err := s.client.sendCompletion(ctx, text)
+	response, err := s.client.sendCompletion(ctx, turn)
 	if err != nil {
 		return err
 	}
@@ -129,6 +135,7 @@ func (s *steeringSession) readSteeringReply(ctx context.Context, request uint32,
 	started := false
 	steeredAck := false
 	target := request
+	var toolCalls toolCallAccumulator
 
 	for {
 		event, ok, err := events.next()
@@ -139,8 +146,20 @@ func (s *steeringSession) readSteeringReply(ctx context.Context, request uint32,
 			return fmt.Errorf("Stavrobot reply ended early: %w", io.ErrUnexpectedEOF)
 		}
 		if event == "[DONE]" {
-			if finishReason != "stop" {
-				return errors.New("Stavrobot reply is incomplete")
+			if steeredAck {
+				if finishReason != "stop" {
+					return errors.New("Stavrobot reply is incomplete")
+				}
+				return nil
+			}
+			calls, err := completedToolCalls(&toolCalls, finishReason)
+			if err != nil {
+				return err
+			}
+			if len(calls) > 0 {
+				if err := emit(provider.SteeringEvent{Kind: provider.SteeringToolCalls, Request: target, ToolCalls: calls}); err != nil {
+					return fmt.Errorf("deliver tool calls: %w", err)
+				}
 			}
 			return nil
 		}
@@ -174,6 +193,9 @@ func (s *steeringSession) readSteeringReply(ctx context.Context, request uint32,
 				if err != nil {
 					return err
 				}
+				if targetRequest != target {
+					toolCalls = toolCallAccumulator{}
+				}
 				target = targetRequest
 				if err := emit(provider.SteeringEvent{Kind: provider.SteeringApplied, Request: request, Target: targetRequest}); err != nil {
 					return fmt.Errorf("deliver steering event: %w", err)
@@ -192,6 +214,9 @@ func (s *steeringSession) readSteeringReply(ctx context.Context, request uint32,
 				}
 			}
 		} else if !steeredAck && len(decoded.Choices) > 0 {
+			if err := toolCalls.add(decoded.Choices[0].Delta.ToolCalls); err != nil {
+				return err
+			}
 			if content := decoded.Choices[0].Delta.Content; content != "" {
 				if err := emit(provider.SteeringEvent{Kind: provider.SteeringDelta, Request: target, Text: content}); err != nil {
 					return fmt.Errorf("deliver reply text: %w", err)
