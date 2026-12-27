@@ -84,6 +84,7 @@ Binary frames are mono signed 16-bit little-endian PCM:
 | `reply.delta` | `turn`, `text` | Public assistant text to append. |
 | `tool.calls` | `turn`, `calls` | Tool calls `{id, name, arguments}` for the turn, with `arguments` a JSON string. Always before `reply.end`. |
 | `reply.end` | `turn` | No more text or tool calls for this turn, whether it succeeded, failed or was superseded by a steered correction. |
+| `reply.spoken` | `turn` | All audio for this turn has finished or was discarded. Sent once per turn, after its `reply.end`. |
 | `segment.start` | `turn`, `segment`, `text` | Audio for this segment follows. |
 | `segment.end` | `segment` | All audio for this segment was sent. |
 | `playback.resume` | | Answers one `speech.started`. |
@@ -108,6 +109,12 @@ The server holds back further synthesis until earlier segments are reported
 `finished`, so every segment that got `segment.end` and was not cancelled must
 eventually be reported. A segment whose synthesis failed also gets `segment.end`;
 its partial audio plays out.
+
+The server sends `reply.spoken` once per turn, after that turn's `reply.end`,
+when no phrase for the turn is queued or being synthesized and every segment of
+the turn was reported `finished` or discarded by `playback.cancel`. A turn that
+never produced audio gets it as soon as it ends. Paused playback delays it until
+the remaining segments finish or are discarded.
 
 ## Interruption
 

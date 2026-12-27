@@ -162,6 +162,15 @@ func (h *harness) expect(wanted ...any) {
 
 func (h *harness) client(message protocol.ClientMessage) { h.connection.in <- message }
 
+func (h *harness) expectNone() {
+	h.t.Helper()
+	select {
+	case got := <-h.connection.out:
+		h.t.Fatalf("unexpected frame %T %+v", got, got)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func (h *harness) expectWithoutResumes(wanted ...any) {
 	h.t.Helper()
 	for _, want := range wanted {
@@ -295,7 +304,7 @@ func TestCorrectionWhileBusyDropsObsoleteSpeech(t *testing.T) {
 	h.client(protocol.SpeechEnded{})
 	h.expect(protocol.PlaybackResume{})
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	second := receive(t, h.responder)
 	if err := second.emit("Changing it. "); err != nil {
 		t.Fatal(err)
@@ -353,7 +362,7 @@ func TestConfirmedSpeechStaysPausedUntilItEnds(t *testing.T) {
 	h.expect(protocol.Transcript{Provisional: "wait"}, protocol.PlaybackCancel{ThroughSegment: 1})
 	time.Sleep(2 * quick.speechLimit)
 	response.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	// A typed turn is answered while the user is still talking.
 	response = h.settle(2)
 	if err := response.emit("Typed reply. "); err != nil {
@@ -391,7 +400,7 @@ func TestEarlierBoundaryKeepsNewerSpeechPaused(t *testing.T) {
 	h.expect(protocol.Transcript{Stable: "first"}, protocol.TurnSubmitted{Turn: 1, Text: "first", Source: protocol.Speech})
 	first := receive(t, h.responder)
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	h.settle(2)
 	h.client(protocol.SpeechEnded{})
 	h.expect(protocol.PlaybackResume{})
@@ -410,7 +419,7 @@ func TestDispatchIsOrdered(t *testing.T) {
 	}
 	h.expectNoResponse()
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	second := receive(t, h.responder)
 	if second.message != "held 2" {
 		t.Fatalf("second = %q", second.message)
@@ -421,6 +430,7 @@ func TestDispatchIsOrdered(t *testing.T) {
 	h.expect(
 		protocol.Failure{Component: protocol.Responder, Message: "The reply failed. Your message may or may not have been acted on, and it was not sent again."},
 		protocol.ReplyEnd{Turn: 2},
+		protocol.ReplySpoken{Turn: 2},
 	)
 	if third := receive(t, h.responder); third.message != "held 3" {
 		t.Fatalf("third = %q", third.message)
@@ -445,6 +455,112 @@ func TestQueuedSpeechIsBounded(t *testing.T) {
 		protocol.ReplyDelta{Turn: 1, Text: "The end."},
 	)
 	h.disconnect()
+}
+
+func TestReplySpokenWaitsForAllAudio(t *testing.T) {
+	h := start(t, patient)
+	h.client(protocol.TextInput{Text: "question"})
+	h.expect(protocol.TurnSubmitted{Turn: 1, Text: "question", Source: protocol.Typed})
+	response := receive(t, h.responder)
+	if err := response.emit("One. Two. "); err != nil {
+		t.Fatal(err)
+	}
+	h.expect(protocol.ReplyDelta{Turn: 1, Text: "One. Two. "})
+	first := receive(t, h.synthesizer)
+	if err := first.emit([]byte("a1")); err != nil {
+		t.Fatal(err)
+	}
+	h.expect(protocol.SegmentStart{Turn: 1, Segment: 1, Text: "One."}, audio{1, "a1"})
+	response.finish <- nil
+	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expectNone()
+
+	first.finish <- nil
+	h.expect(protocol.SegmentEnd{Segment: 1})
+	second := receive(t, h.synthesizer)
+	if second.text != "Two." {
+		t.Fatalf("second phrase = %q", second.text)
+	}
+	if err := second.emit([]byte("a2")); err != nil {
+		t.Fatal(err)
+	}
+	h.expect(protocol.SegmentStart{Turn: 1, Segment: 2, Text: "Two."}, audio{2, "a2"})
+	second.finish <- nil
+	h.expect(protocol.SegmentEnd{Segment: 2})
+
+	h.client(protocol.PlaybackProgress{Segment: 1, Finished: true})
+	h.expectNone()
+	h.client(protocol.PlaybackProgress{Segment: 2, Finished: true})
+	h.expect(protocol.ReplySpoken{Turn: 1})
+	// A repeated finish report must not repeat reply.spoken.
+	h.client(protocol.PlaybackProgress{Segment: 2, Finished: true})
+	h.expectNone()
+	h.disconnect()
+}
+
+func TestReplySpokenAfterPlaybackCancel(t *testing.T) {
+	h := start(t, patient)
+	h.client(protocol.Microphone{PCM: []byte{0, 0}})
+	response, synthesis := h.speaking("One. ")
+	synthesis.finish <- nil
+	h.expect(protocol.SegmentEnd{Segment: 1})
+	response.finish <- nil
+	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expectNone()
+
+	h.speechStarted()
+	h.hear("stop", false)
+	h.expect(
+		protocol.Transcript{Provisional: "stop"},
+		protocol.PlaybackCancel{ThroughSegment: 1},
+		protocol.ReplySpoken{Turn: 1},
+	)
+	h.disconnect()
+}
+
+func TestReplySpokenForTurnsWithoutAudio(t *testing.T) {
+	t.Run("empty reply", func(t *testing.T) {
+		h := start(t, patient)
+		h.client(protocol.TextInput{Text: "question"})
+		h.expect(protocol.TurnSubmitted{Turn: 1, Text: "question", Source: protocol.Typed})
+		response := receive(t, h.responder)
+		response.finish <- nil
+		h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
+		h.disconnect()
+	})
+
+	t.Run("failure", func(t *testing.T) {
+		h := start(t, patient)
+		h.client(protocol.TextInput{Text: "question"})
+		h.expect(protocol.TurnSubmitted{Turn: 1, Text: "question", Source: protocol.Typed})
+		response := receive(t, h.responder)
+		response.finish <- errors.New("unreachable")
+		h.expect(
+			protocol.Failure{Component: protocol.Responder, Message: replyFailureMessage},
+			protocol.ReplyEnd{Turn: 1},
+			protocol.ReplySpoken{Turn: 1},
+		)
+		h.disconnect()
+	})
+
+	t.Run("muted reply", func(t *testing.T) {
+		h := start(t, patient)
+		h.client(protocol.TextInput{Text: "first"})
+		h.expect(protocol.TurnSubmitted{Turn: 1, Text: "first", Source: protocol.Typed})
+		first := receive(t, h.responder)
+		h.client(protocol.TextInput{Text: "second"})
+		h.expect(protocol.TurnSubmitted{Turn: 2, Text: "second", Source: protocol.Typed})
+		if err := first.emit("One. "); err != nil {
+			t.Fatal(err)
+		}
+		h.expect(protocol.ReplyDelta{Turn: 1, Text: "One. "})
+		if len(h.synthesizer) != 0 {
+			t.Fatal("muted reply was synthesized")
+		}
+		first.finish <- nil
+		h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
+		h.disconnect()
+	})
 }
 
 func TestSpeechAheadOfPlaybackIsBounded(t *testing.T) {
@@ -492,9 +608,33 @@ func TestFailuresAreReportedWithoutReplay(t *testing.T) {
 		protocol.Failure{Component: protocol.Responder, Message: "The reply failed. Your message may or may not have been acted on, and it was not sent again."},
 		protocol.ReplyEnd{Turn: 1},
 	)
-	h.settle(2, protocol.PlaybackCancel{ThroughSegment: 1})
+	h.settle(2, protocol.PlaybackCancel{ThroughSegment: 1}, protocol.ReplySpoken{Turn: 1})
 	if len(h.synthesizer) != 0 || len(h.responder) != 0 {
 		t.Fatal("work was repeated")
+	}
+	h.disconnect()
+}
+
+func TestSynthesisFailureBeforeAudioFinishesEndedReply(t *testing.T) {
+	h := start(t, patient)
+	h.client(protocol.TextInput{Text: "question"})
+	h.expect(protocol.TurnSubmitted{Turn: 1, Text: "question", Source: protocol.Typed})
+	response := receive(t, h.responder)
+	if err := response.emit("One. Two. "); err != nil {
+		t.Fatal(err)
+	}
+	h.expect(protocol.ReplyDelta{Turn: 1, Text: "One. Two. "})
+	synthesis := receive(t, h.synthesizer)
+	response.finish <- nil
+	h.expect(protocol.ReplyEnd{Turn: 1})
+	synthesis.finish <- errors.New("secret detail")
+	h.expect(
+		protocol.Failure{Component: protocol.Synthesizer, Message: "Speech output failed. The reply is shown as text."},
+		protocol.ReplySpoken{Turn: 1},
+	)
+	h.expectNone()
+	if len(h.synthesizer) != 0 {
+		t.Fatal("queued phrase was not dropped")
 	}
 	h.disconnect()
 }
@@ -757,7 +897,7 @@ func TestQueuedReplyIsMutedByInterruption(t *testing.T) {
 	h.hear("stop", false)
 	h.expect(protocol.Transcript{Provisional: "stop"})
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	second := receive(t, h.responder)
 	if second.message != "second" {
 		t.Fatalf("second = %q", second.message)
@@ -848,20 +988,20 @@ func TestHeldSpeechTypedFlushWaitsBehindActiveReply(t *testing.T) {
 	)
 	h.expectNoResponse()
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	spoken := receive(t, h.responder)
 	if spoken.message != "spoken" {
 		t.Fatalf("spoken message = %q", spoken.message)
 	}
 	h.expectNoResponse()
 	spoken.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 2})
+	h.expect(protocol.ReplyEnd{Turn: 2}, protocol.ReplySpoken{Turn: 2})
 	typed := receive(t, h.responder)
 	if typed.message != "typed" {
 		t.Fatalf("typed message = %q", typed.message)
 	}
 	typed.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 3})
+	h.expect(protocol.ReplyEnd{Turn: 3}, protocol.ReplySpoken{Turn: 3})
 	h.disconnect()
 }
 

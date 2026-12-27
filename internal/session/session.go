@@ -71,6 +71,7 @@ func newSessionFunc(recognizer provider.Recognizer, synthesizer provider.Synthes
 			timing:            timing,
 			events:            make(chan event),
 			replies:           map[uint32]*reply{},
+			awaitingSpoken:    map[uint32]bool{},
 			unplayed:          map[uint32]uint32{},
 			steerStreams:      map[uint32]*steerStream{},
 			turnStream:        map[uint32]uint32{},
@@ -172,13 +173,14 @@ type controller struct {
 	turn uint32
 	// responseQueue keeps submissions in order locally while one Respond is
 	// active, so the next reaches the agent only after the previous returns.
-	responseQueue []queuedResponse
-	responding    bool
-	replies       map[uint32]*reply // Only those still being generated.
-	phrases       []phrase
-	speaking      *synthesis
-	segment       uint32
-	unplayed      map[uint32]uint32 // Segment to the turn that owns it.
+	responseQueue  []queuedResponse
+	responding     bool
+	replies        map[uint32]*reply // Only those still being generated.
+	awaitingSpoken map[uint32]bool   // Turns whose ReplyEnd was sent but speech may remain.
+	phrases        []phrase
+	speaking       *synthesis
+	segment        uint32
+	unplayed       map[uint32]uint32 // Segment to the turn that owns it.
 
 	tools              []provider.ToolDefinition
 	toolsDeclared      bool
@@ -310,6 +312,7 @@ func (c *controller) handle(message protocol.ClientMessage) error {
 	case protocol.PlaybackProgress:
 		if message.Finished {
 			delete(c.unplayed, message.Segment)
+			return c.finishSpokenTurns()
 		}
 	case protocol.ToolsDeclare:
 		return c.declareTools(message)
@@ -729,7 +732,7 @@ func (c *controller) interrupt() error {
 			return err
 		}
 	}
-	return nil
+	return c.finishSpokenTurns()
 }
 
 // answerSpeech releases the browser's pause for every speech.started so far. It
@@ -1101,6 +1104,45 @@ func (c *controller) endReplies(turns []uint32, err error) error {
 		if sendErr := c.send(protocol.ReplyEnd{Turn: turn}); sendErr != nil {
 			return sendErr
 		}
+		c.awaitingSpoken[turn] = true
+	}
+	return c.finishSpokenTurns()
+}
+
+// hasPendingAudio reports whether a turn still has a phrase waiting, active
+// synthesis, or a segment the browser has not finished or discarded.
+func (c *controller) hasPendingAudio(turn uint32) bool {
+	if c.speaking != nil && c.speaking.turn == turn {
+		return true
+	}
+	for _, queued := range c.phrases {
+		if queued.turn == turn {
+			return true
+		}
+	}
+	for _, owner := range c.unplayed {
+		if owner == turn {
+			return true
+		}
+	}
+	return false
+}
+
+// finishSpokenTurns sends ReplySpoken once per ended turn whose audio is gone.
+// Ready turns are sorted so messages leave in turn order when endings overlap.
+func (c *controller) finishSpokenTurns() error {
+	turns := make([]uint32, 0, len(c.awaitingSpoken))
+	for turn := range c.awaitingSpoken {
+		if !c.hasPendingAudio(turn) {
+			turns = append(turns, turn)
+		}
+	}
+	slices.Sort(turns)
+	for _, turn := range turns {
+		delete(c.awaitingSpoken, turn)
+		if err := c.send(protocol.ReplySpoken{Turn: turn}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1181,13 +1223,15 @@ func (c *controller) endSegment(job *synthesis, err error) error {
 			return err
 		}
 	}
-	if err == nil {
-		return nil
+	if err != nil {
+		// Speaking the rest of a reply with a gap in it would mislead.
+		if reply := c.replies[job.turn]; reply != nil {
+			reply.muted, reply.unspoken = true, ""
+		}
+		c.phrases = slices.DeleteFunc(c.phrases, func(p phrase) bool { return p.turn == job.turn })
+		if failErr := c.fail(protocol.Synthesizer, "Speech output failed. The reply is shown as text.", err); failErr != nil {
+			return failErr
+		}
 	}
-	// Speaking the rest of a reply with a gap in it would mislead.
-	if reply := c.replies[job.turn]; reply != nil {
-		reply.muted, reply.unspoken = true, ""
-	}
-	c.phrases = slices.DeleteFunc(c.phrases, func(p phrase) bool { return p.turn == job.turn })
-	return c.fail(protocol.Synthesizer, "Speech output failed. The reply is shown as text.", err)
+	return c.finishSpokenTurns()
 }

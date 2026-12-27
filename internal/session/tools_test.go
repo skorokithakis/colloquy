@@ -288,7 +288,7 @@ func TestDelayedToolResultsDoNotFlushLaterTurn(t *testing.T) {
 	}
 	h.expect(protocol.ToolCalls{Turn: 1, Calls: calls})
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 
 	h.client(protocol.TextInput{Text: "second"})
 	h.expect(protocol.TurnSubmitted{Turn: 2, Text: "second", Source: protocol.Typed})
@@ -340,7 +340,7 @@ func TestMalformedToolResultsAreRecoverable(t *testing.T) {
 	}
 	h.expect(protocol.ToolCalls{Turn: 1, Calls: calls})
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 
 	malformed := []string{
 		`{"type":"tool.results"}`,
@@ -424,7 +424,7 @@ func TestProviderToolCallsAreValidated(t *testing.T) {
 			}
 			h.expect(protocol.Failure{Component: protocol.Responder, Message: replyFailureMessage})
 			call.finish <- nil
-			h.expect(protocol.ReplyEnd{Turn: 1})
+			h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 			h.client(protocol.ToolResults{Results: []provider.ToolResult{{ID: "call_1", Content: "x"}}})
 			h.expect(protocol.Failure{Component: protocol.Session, Message: "The tool results did not match the pending tool calls."})
 			h.disconnect()
@@ -447,7 +447,7 @@ func TestProviderToolCallIDMustBeUnambiguousInSession(t *testing.T) {
 		}
 		h.expect(protocol.ToolCalls{Turn: 1, Calls: calls})
 		first.finish <- nil
-		h.expect(protocol.ReplyEnd{Turn: 1})
+		h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 
 		h.client(protocol.TextInput{Text: "second"})
 		h.expect(protocol.TurnSubmitted{Turn: 2, Text: "second", Source: protocol.Typed})
@@ -457,7 +457,7 @@ func TestProviderToolCallIDMustBeUnambiguousInSession(t *testing.T) {
 		}
 		h.expect(protocol.Failure{Component: protocol.Responder, Message: replyFailureMessage})
 		second.finish <- nil
-		h.expect(protocol.ReplyEnd{Turn: 2})
+		h.expect(protocol.ReplyEnd{Turn: 2}, protocol.ReplySpoken{Turn: 2})
 
 		// The first pending batch is still the only one matching call_1.
 		h.client(protocol.ToolResults{Results: []provider.ToolResult{{ID: "call_1", Content: "now"}}})
@@ -482,12 +482,12 @@ func TestProviderToolCallIDMustBeUnambiguousInSession(t *testing.T) {
 		}
 		h.expect(protocol.ToolCalls{Turn: 1, Calls: calls})
 		first.finish <- nil
-		h.expect(protocol.ReplyEnd{Turn: 1})
+		h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 		h.client(protocol.ToolResults{Results: []provider.ToolResult{{ID: "call_1", Content: "now"}}})
 		h.expect(protocol.TurnSubmitted{Turn: 2, Text: "", Source: protocol.Tool})
 		second := receive(t, h.responder.calls)
 		second.finish <- nil
-		h.expect(protocol.ReplyEnd{Turn: 2})
+		h.expect(protocol.ReplyEnd{Turn: 2}, protocol.ReplySpoken{Turn: 2})
 
 		h.client(protocol.TextInput{Text: "again"})
 		h.expect(protocol.TurnSubmitted{Turn: 3, Text: "again", Source: protocol.Typed})
@@ -534,7 +534,7 @@ func TestToolResultsInvalidAndStale(t *testing.T) {
 	}
 	h.expect(protocol.ToolCalls{Turn: 1, Calls: calls})
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 
 	invalid := []protocol.ToolResults{
 		{Results: nil},
@@ -564,7 +564,7 @@ func TestToolResultsInvalidAndStale(t *testing.T) {
 		t.Fatalf("continuation = %+v", second.request)
 	}
 	second.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 2})
+	h.expect(protocol.ReplyEnd{Turn: 2}, protocol.ReplySpoken{Turn: 2})
 
 	// A second batch for the same calls is stale.
 	h.client(protocol.ToolResults{Results: []protocol.ToolResult{{ID: "call_1", Content: "again"}}})
@@ -591,7 +591,7 @@ func TestToolDeclarationRules(t *testing.T) {
 	h.expect(protocol.TurnSubmitted{Turn: 1, Text: "hello", Source: protocol.Typed})
 	call := receive(t, h.responder.calls)
 	call.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	h.client(protocol.ToolsDeclare{Tools: testTools()})
 	h.expect(protocol.Failure{Component: protocol.Session, Message: "Tools can only be declared once, before input."})
 	h.disconnect()
@@ -609,7 +609,7 @@ func TestToolResultsWaitInNormalOrdering(t *testing.T) {
 	}
 	h.expect(protocol.ToolCalls{Turn: 1, Calls: calls})
 	first.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 
 	h.client(protocol.TextInput{Text: "second"})
 	h.expect(protocol.TurnSubmitted{Turn: 2, Text: "second", Source: protocol.Typed})
@@ -622,7 +622,7 @@ func TestToolResultsWaitInNormalOrdering(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	second.finish <- nil
-	h.expect(protocol.ReplyEnd{Turn: 2})
+	h.expect(protocol.ReplyEnd{Turn: 2}, protocol.ReplySpoken{Turn: 2})
 	third := receive(t, h.responder.calls)
 	if third.request.ToolResults[0].Content != "now" {
 		t.Fatalf("continuation = %+v", third.request)
@@ -794,7 +794,7 @@ func TestSteeringToolCallsRouteToTargetTurn(t *testing.T) {
 	if err := first.emit(provider.SteeringEvent{Kind: provider.SteeringApplied, Request: 1, Target: 2}); err != nil {
 		t.Fatal(err)
 	}
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	calls := []provider.ToolCall{{ID: "call_1", Name: "get_current_time", Arguments: "{}"}}
 	if err := first.emit(provider.SteeringEvent{Kind: provider.SteeringToolCalls, Request: 2, ToolCalls: calls}); err != nil {
 		t.Fatal(err)

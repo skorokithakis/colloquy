@@ -309,20 +309,23 @@ A person still has to check, with real keys:
 
 ## Client tools
 
-Before any input, the page declares two client tools that run in the browser:
-`get_current_time`, which returns the local date, time and time zone, and
-`get_window_size`, which returns the viewport width and height in pixels. The
-server forwards those declarations with every request to Stavrobot. When the
+Before any input, the page declares three client tools that run in the browser:
+`get_current_time`, which returns the local date, time and time zone,
+`get_window_size`, which returns the viewport width and height in pixels, and
+`hang_up`, which ends the call after the reply containing it has been spoken.
+The server forwards those declarations with every request to Stavrobot. When the
 assistant calls one, the call appears on the page before the reply ends as a
 compact Tool entry, and the page runs it and returns the result; the assistant
-then continues in a new turn with the result. Only the assistant's reply is
+then continues in a new turn with the result. `hang_up` is the exception: the
+page returns no result, so the assistant does not continue. Only the assistant's reply is
 spoken, and a tool call or result does not add a duplicate user message. Text
 alongside a tool call is still shown and spoken as usual. The server never runs
 browser tools or waits for their results, and replies end normally if no result
 arrives. Invalid, incomplete, duplicate or stale results are rejected with a
 session error and do not send a turn.
 
-In demo mode, type `tool get_current_time` or `tool get_window_size` to simulate
-a call to a declared tool with no arguments. The next reply echoes the result
-from the browser. A tool that was not declared is never called; the message is
-just echoed like any other.
+In demo mode, type `tool get_current_time`, `tool get_window_size` or
+`tool hang_up` to simulate a call to a declared tool with no arguments. The next
+reply echoes the result from the browser. `tool hang_up` sends no result and
+stops the session instead. A tool that was not declared is never called; the
+message is just echoed like any other.

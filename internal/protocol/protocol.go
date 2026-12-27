@@ -214,6 +214,12 @@ type ReplyEnd struct {
 	Turn uint32 `json:"turn"`
 }
 
+// ReplySpoken says all audio for a turn has finished or been discarded. It
+// follows ReplyEnd for the same turn.
+type ReplySpoken struct {
+	Turn uint32 `json:"turn"`
+}
+
 // SegmentStart introduces the audio of one phrase of a reply.
 type SegmentStart struct {
 	Turn    uint32 `json:"turn"`
@@ -259,6 +265,7 @@ func (TurnSubmitted) serverType() string  { return "turn.submitted" }
 func (ReplyDelta) serverType() string     { return "reply.delta" }
 func (ToolCalls) serverType() string      { return "tool.calls" }
 func (ReplyEnd) serverType() string       { return "reply.end" }
+func (ReplySpoken) serverType() string    { return "reply.spoken" }
 func (SegmentStart) serverType() string   { return "segment.start" }
 func (SegmentEnd) serverType() string     { return "segment.end" }
 func (PlaybackResume) serverType() string { return "playback.resume" }

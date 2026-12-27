@@ -10,6 +10,7 @@ import {SpeechDetector} from "./speech-detector.js";
  *   | {type: "reply.delta", data: {turn: number, text: string}}
  *   | {type: "tool.calls", data: {turn: number, calls: Array<{id: string, name: string, arguments: string}>}}
  *   | {type: "reply.end", data: {turn: number}}
+ *   | {type: "reply.spoken", data: {turn: number}}
  *   | {type: "segment.start", data: {turn: number, segment: number, text: string}}
  *   | {type: "segment.end", data: {segment: number}}
  *   | {type: "playback.resume"}
@@ -32,6 +33,14 @@ const TOOLS = [
     function: {
       name: "get_window_size",
       description: "Get the viewport width and height in pixels.",
+      parameters: {type: "object", properties: {}, additionalProperties: false},
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "hang_up",
+      description: "End the voice call. Say any goodbye in the same reply before calling it; the call ends after that reply has been spoken.",
       parameters: {type: "object", properties: {}, additionalProperties: false},
     },
   },
@@ -170,9 +179,17 @@ function runTool({name, arguments: argumentsText}) {
     case "get_window_size":
       if (!hasNoArguments(argumentsText)) return "Invalid arguments.";
       return `${window.innerWidth}x${window.innerHeight}`;
+    case "hang_up":
+      if (!hasNoArguments(argumentsText)) return "Invalid arguments.";
+      return "Call ended.";
     default:
       return "Unsupported tool.";
   }
+}
+
+/** @param {{name: string, arguments: string}} call */
+function isHangUp({name, arguments: argumentsText}) {
+  return name === "hang_up" && hasNoArguments(argumentsText);
 }
 
 /**
@@ -202,6 +219,8 @@ class Session {
   #lastSpeech = null;
   /** @type {number | null} */
   #interrupted = null;
+  /** @type {number | null} The turn whose `reply.spoken` stops the session after a `hang_up` call. */
+  #hangUpTurn = null;
   #onClosed;
 
   /** @param {() => void} onClosed */
@@ -336,6 +355,9 @@ class Session {
       }
       case "reply.end":
         break;
+      case "reply.spoken":
+        if (message.data.turn === this.#hangUpTurn) this.stop();
+        break;
       case "segment.start":
         this.#segmentTurns.set(message.data.segment, message.data.turn);
         this.#playback.start(message.data.segment);
@@ -406,6 +428,10 @@ class Session {
       });
       return {id: call.id, content};
     });
+    if (calls.some(isHangUp)) {
+      this.#hangUpTurn ??= turnIdentifier;
+      return;
+    }
     if (results.length > 0) this.#send("tool.results", {results});
   }
 

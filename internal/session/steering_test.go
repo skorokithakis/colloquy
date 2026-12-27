@@ -150,7 +150,7 @@ func TestSteeringRoutesCorrectionToLatestTurn(t *testing.T) {
 	h.expectNone()
 
 	h.emit(first, provider.SteeringEvent{Kind: provider.SteeringApplied, Request: 1, Target: 2})
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	h.emit(first, provider.SteeringEvent{Kind: provider.SteeringDelta, Request: 2, Text: "Updated. "})
 	h.expect(protocol.ReplyDelta{Turn: 2, Text: "Updated. "})
 	h.finish(first, nil)
@@ -171,7 +171,7 @@ func TestSteeringMarkerBeforeCorrectionEvents(t *testing.T) {
 	// The marker and routed text arrive before the correction stream's own
 	// events and acknowledgement.
 	h.emit(first, provider.SteeringEvent{Kind: provider.SteeringApplied, Request: 1, Target: 2})
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	h.emit(first, provider.SteeringEvent{Kind: provider.SteeringDelta, Request: 2, Text: "Updated. "})
 	h.expect(protocol.ReplyDelta{Turn: 2, Text: "Updated. "})
 	h.emit(second, provider.SteeringEvent{Kind: provider.SteeringStarted, Request: 2})
@@ -222,7 +222,7 @@ func TestSteeringDeadCorrectionWaitsForEarlierStream(t *testing.T) {
 		h.expectNone()
 
 		h.emit(first, provider.SteeringEvent{Kind: provider.SteeringApplied, Request: 1, Target: 2})
-		h.expect(protocol.ReplyEnd{Turn: 1})
+		h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 		h.emit(first, provider.SteeringEvent{Kind: provider.SteeringDelta, Request: 2, Text: "Answer on A. "})
 		h.expect(protocol.ReplyDelta{Turn: 2, Text: "Answer on A. "})
 		h.finish(first, nil)
@@ -245,8 +245,10 @@ func TestSteeringDeadCorrectionWaitsForEarlierStream(t *testing.T) {
 		h.finish(first, nil)
 		h.expect(
 			protocol.ReplyEnd{Turn: 1},
+			protocol.ReplySpoken{Turn: 1},
 			protocol.Failure{Component: protocol.Responder, Message: "The reply failed. Your message may or may not have been acted on, and it was not sent again."},
 			protocol.ReplyEnd{Turn: 2},
+			protocol.ReplySpoken{Turn: 2},
 		)
 		h.disconnect()
 	})
@@ -312,12 +314,12 @@ func TestSteeringLateSteeredAckEndsReplyOnce(t *testing.T) {
 	h.expectNone()
 
 	h.finish(first, nil)
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 
 	// The target stream is gone, so the correction's acknowledgement ends its
 	// reply immediately, and only once.
 	h.emit(second, provider.SteeringEvent{Kind: provider.SteeringSteered, Request: 2, Target: 1})
-	h.expect(protocol.ReplyEnd{Turn: 2})
+	h.expect(protocol.ReplyEnd{Turn: 2}, protocol.ReplySpoken{Turn: 2})
 	h.emit(second, provider.SteeringEvent{Kind: provider.SteeringSteered, Request: 2, Target: 1})
 	h.expectNone()
 	h.finish(second, nil)
@@ -343,12 +345,12 @@ func TestSteeringIndependentCorrectionAppliesBeforeText(t *testing.T) {
 	// B applies C before emitting any text of its own, then finishes while A is
 	// still active. C's reply must still end with B.
 	h.emit(second, provider.SteeringEvent{Kind: provider.SteeringApplied, Request: 2, Target: 3})
-	h.expect(protocol.ReplyEnd{Turn: 2})
+	h.expect(protocol.ReplyEnd{Turn: 2}, protocol.ReplySpoken{Turn: 2})
 	h.finish(second, nil)
-	h.expect(protocol.ReplyEnd{Turn: 3})
+	h.expect(protocol.ReplyEnd{Turn: 3}, protocol.ReplySpoken{Turn: 3})
 	h.finish(third, nil)
 	h.expectNone()
 	h.finish(first, nil)
-	h.expect(protocol.ReplyEnd{Turn: 1})
+	h.expect(protocol.ReplyEnd{Turn: 1}, protocol.ReplySpoken{Turn: 1})
 	h.disconnect()
 }
