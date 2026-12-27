@@ -306,6 +306,24 @@ func TestTypedSpokenAndCorrectedTurns(t *testing.T) {
 	}
 }
 
+func TestStopIsOrdinaryTypedText(t *testing.T) {
+	s, origin := startApplication(t)
+	b := connect(t, origin)
+
+	b.typeText("/stop")
+	if got := b.await("turn.submitted").Data; got.Source != "typed" || got.Text != "/stop" {
+		t.Fatalf("turn = %+v", got)
+	}
+	var reply strings.Builder
+	for reply.String() != "Reply to /stop. " {
+		reply.WriteString(b.await("reply.delta").Data.Text)
+	}
+	b.await("reply.end")
+	if got := receive(t, s.messages); got != "/stop" {
+		t.Fatalf("Stavrobot received %q, want %q", got, "/stop")
+	}
+}
+
 func TestDemoModeNeverCallsStavrobot(t *testing.T) {
 	s, origin := startApplicationWith(t, func(stavrobotURL string) (config.Config, error) {
 		t.Setenv("SONIOX_API_KEY", "key")

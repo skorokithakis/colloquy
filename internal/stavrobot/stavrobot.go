@@ -29,19 +29,15 @@ const maximumLineBytes = 1024 * 1024
 // take as long as it needs.
 const responseHeaderTimeout = 30 * time.Second
 
-// A stop control is a short request, so its whole body is bounded too.
-const defaultStopBodyTimeout = 10 * time.Second
-
 var _ provider.Responder = (*Client)(nil)
 
 // Client is a provider.Responder backed by Stavrobot.
 type Client struct {
-	endpoint        string
-	apiKey          config.Secret
-	model           string
-	http            *http.Client
-	steer           bool
-	stopBodyTimeout time.Duration
+	endpoint string
+	apiKey   config.Secret
+	model    string
+	http     *http.Client
+	steer    bool
 }
 
 // New returns a client for the API at baseURL, which includes the version path,
@@ -60,11 +56,10 @@ func New(baseURL string, apiKey config.Secret, model string, steer bool) (*Clien
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = responseHeaderTimeout
 	return &Client{
-		endpoint:        parsed.JoinPath("chat/completions").String(),
-		apiKey:          apiKey,
-		model:           model,
-		steer:           steer,
-		stopBodyTimeout: defaultStopBodyTimeout,
+		endpoint: parsed.JoinPath("chat/completions").String(),
+		apiKey:   apiKey,
+		model:    model,
+		steer:    steer,
 		http: &http.Client{
 			Transport: transport,
 			// Following a 307 or 308 would submit the message a second time.
@@ -88,7 +83,7 @@ type completionRequest struct {
 // history, so only the new message is sent. Errors omit everything the server
 // wrote, because they are logged.
 func (c *Client) Respond(ctx context.Context, text string, emit func(text string) error) error {
-	response, err := c.sendCompletion(ctx, text, false, "")
+	response, err := c.sendCompletion(ctx, text, false)
 	if err != nil {
 		return err
 	}
@@ -119,7 +114,7 @@ type chunk struct {
 	} `json:"stavrobot"`
 }
 
-func (c *Client) sendCompletion(ctx context.Context, text string, steer bool, stopTarget string) (*http.Response, error) {
+func (c *Client) sendCompletion(ctx context.Context, text string, steer bool) (*http.Response, error) {
 	body, err := json.Marshal(completionRequest{
 		Model:    c.model,
 		Messages: []message{{Role: "user", Content: text}},
@@ -137,9 +132,6 @@ func (c *Client) sendCompletion(ctx context.Context, text string, steer bool, st
 	request.Header.Set("Accept", "text/event-stream")
 	if steer {
 		request.Header.Set("X-Stavrobot-Steer", "true")
-	}
-	if stopTarget != "" {
-		request.Header.Set("X-Stavrobot-Stop", stopTarget)
 	}
 	response, err := c.http.Do(request)
 	if err != nil {

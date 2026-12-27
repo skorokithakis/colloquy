@@ -2,10 +2,7 @@
 // docs/contracts.md describes their meaning.
 package provider
 
-import (
-	"context"
-	"errors"
-)
+import "context"
 
 // Recognizer turns speech into text.
 type Recognizer interface {
@@ -67,51 +64,27 @@ const (
 	// SteeringSteered reports that Request was steered into Target's stream and
 	// produces no reply text itself.
 	SteeringSteered
-	// SteeringStopped reports that Request's stream received the final stopped
-	// event for a cancellation.
-	SteeringStopped
 )
 
 // SteeringEvent is one thing a steering responder reports to the controller.
 type SteeringEvent struct {
 	Kind SteeringEventKind
-	// Request is the submitting turn for Started, Applied, Steered and Stopped,
-	// and the turn that receives Text for Delta.
+	// Request is the submitting turn for Started, Applied and Steered, and the
+	// turn that receives Text for Delta.
 	Request uint32
 	// Target is the correction turn for Applied, or the stream's submitting turn
 	// that receives the reply for Steered.
 	Target uint32
 	Text   string
-	// Stoppable reports whether Started's stream advertised cancellation.
-	Stoppable bool
 }
-
-// StopResult is how a responder answered a stop control request.
-type StopResult uint8
-
-const (
-	StopStopped StopResult = iota
-	StopIgnored
-)
-
-var (
-	// ErrStopStale says the stop target is no longer active.
-	ErrStopStale = errors.New("stop target is not active")
-	// ErrStopUnsupported says the active stream did not advertise cancellation.
-	ErrStopUnsupported = errors.New("stop is not supported by this stream")
-)
 
 // Steering is one session's view of a steerable responder. It maps the
 // controller's turn identifiers to the responder's concurrent streams, so
-// control requests and events cannot cross streams.
+// events cannot cross streams.
 type Steering interface {
 	// Respond submits message for request exactly once, without retrying. It may
 	// be called concurrently for different requests. Events are in stream order.
 	Respond(ctx context.Context, request uint32, message string, emit func(SteeringEvent) error) error
-	// Stop requests cancellation of request's active stream. It returns
-	// ErrStopStale or ErrStopUnsupported without sending a control request when
-	// the target cannot be cancelled.
-	Stop(ctx context.Context, request uint32) (StopResult, error)
 }
 
 // SteeringResponder is a Responder that can open a Steering session.

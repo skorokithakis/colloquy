@@ -35,7 +35,7 @@ Greek and in English otherwise:
 
 Case and punctuation do not matter. Replies arrive one word every 150 ms.
 
-Demo mode has no [steering or Cancel](#steering-and-cancel).
+Demo mode has no [steering](#steering).
 
 Assistant requests are serialized in demo mode too. A message typed or spoken
 while a reply streams waits until that reply finishes, then runs in order.
@@ -55,7 +55,7 @@ not start without the required ones.
 | `STAVROBOT_URL` | Required except in demo mode. Base URL of Stavrobot's OpenAI-compatible API, **including `/v1`**. Use HTTPS unless it is on the same machine. |
 | `STAVROBOT_API_KEY` | Required except in demo mode. Stavrobot credential. |
 | `STAVROBOT_MODEL` | Optional. Model name to request. |
-| `STAVROBOT_STEER` | Optional. `true` turns on [steering and Cancel](#steering-and-cancel). Default `false`. Any other value stops the server from starting. Ignored in demo mode. |
+| `STAVROBOT_STEER` | Optional. `true` turns on [steering](#steering). Default `false`. Any other value stops the server from starting. Ignored in demo mode. |
 | `COLLOQUY_ADDRESS` | Listen address. Default `127.0.0.1:8737`. |
 | `COLLOQUY_ORIGIN` | The one origin browsers may use. Default `http://` plus the address. Required if the address is not loopback. |
 | `COLLOQUY_TURN_GRACE_MS` | Optional. Whole number of milliseconds a finalized spoken turn waits for resumed speech before it is submitted. Default `800`. `0` disables the hold. Negative, non-numeric or overflowing values stop the server from starting. |
@@ -66,7 +66,7 @@ the server can use the agent. To use another machine, put an authenticating TLS
 proxy in front that keeps the `Host` header, and set `COLLOQUY_ORIGIN` to its
 `https://` origin. Browsers only allow the microphone on HTTPS or loopback.
 
-## Steering and Cancel
+## Steering
 
 With `STAVROBOT_STEER=true`, a correction reaches Stavrobot while it's still
 working on your last message. It needs a Stavrobot whose OpenAI-compatible API
@@ -80,30 +80,14 @@ Then one of two things happens:
   and the updated answer appears under your correction. You can send several.
 - It arrives too late for that, and gets a reply of its own. Both replies stay.
 
-A **Cancel** button appears next to Stop while there's work that Stavrobot says
-it can cancel. Press it, or type `/stop` and send. Saying "stop" does nothing
-special: it's sent as an ordinary message.
+Colloquy only follows a correction from one of its own requests to another. If
+Stavrobot reports a merge with anything else, that reply fails.
 
-| | Cancel or `/stop` | Stop |
-|---|---|---|
-| Session and microphone | Stay on | End |
-| Stavrobot | Is asked to stop the work | Is not asked. Colloquy just stops listening for the reply, and the work may carry on |
-
-Cancel stops only the oldest running reply and corrections already steered into
-it. A correction that got its own reply, or has not been confirmed as steered
-into the cancelled reply, keeps running until Stavrobot stops it or it finishes.
-Speech held before pressing Cancel and corrections still queued locally are
-discarded. Speech and messages sent after pressing Cancel are kept, and go to
-Stavrobot once the request to cancel has been answered. Audio belonging to other
-replies keeps playing.
-
-Cancel can't undo anything. Whatever a tool already did stays done, and a tool
-that's running may still finish. If cancelling is refused, fails or takes more
-than 10 seconds, the page says so and the reply may continue.
-
-Colloquy only asks to cancel requests it sent itself. It also only follows a
-correction from one of its own requests to another. If Stavrobot reports a merge
-with anything else, that reply fails.
+Typing `/stop` sends an ordinary message. There's no Cancel button or command,
+and Colloquy never asks Stavrobot to stop work. Pressing Stop ends the session,
+stops listening for replies and drops queued messages and held speech. The active
+request is cancelled from this side, but whatever Stavrobot is doing may carry
+on.
 
 A reply can take as long as its tools need. There's no timeout once Stavrobot
 has sent response headers, which it has 30 seconds to do. A failed request is
@@ -141,7 +125,7 @@ is governed by their settings and terms.
 ## Limitations
 
 These come from what Stavrobot's API currently offers. The first two apply
-without [steering](#steering-and-cancel), which is the default and the only
+without [steering](#steering), which is the default and the only
 behaviour in demo mode:
 
 - Messages are sent in order, one assistant request at a time. The next message
@@ -192,12 +176,14 @@ And in speech:
 
 The Go tests use local substitutes for Soniox and Stavrobot, plus fake providers
 for the session controller. They cover serial request ordering and overlap,
-failure recovery, dropping queued requests and held speech on stop, turn grace
-merging, delayed recognition, noise, withdrawn continuations, recognition
-failure, zero grace, duplicate endpoints and config parsing. For steering they
-cover long-running tools, several corrections in either reporting order, late
-corrections, cancellation and its failures, lost streams and disconnects. They do
-not run the page's JavaScript, and none of them talks to a real Stavrobot. The shared contracts are in
+failure recovery, dropping queued requests and held speech on stop, interruption,
+turn grace merging, delayed recognition, noise, withdrawn continuations,
+recognition failure, zero grace, duplicate endpoints and config parsing. For
+steering they cover long-running tools, several corrections in either reporting
+order, late corrections, lost acknowledgements, interruptions, turn grace,
+disconnects and cleanup. They also check that `/stop` goes to Stavrobot as
+ordinary text. They do not run the page's JavaScript, and none of them talks to a
+real Stavrobot. The shared contracts are in
 [docs/contracts.md](docs/contracts.md).
 
 ## Live checks
@@ -216,17 +202,18 @@ Then run all scenarios, some by name, or list them:
     checks/browser.py english noise
     checks/browser.py --list
 
-It covers typed turns, including `/stop` with nothing to cancel; spoken English, Greek and mixed turns; a short pause inside
-a sentence; an unfinished sentence; two spoken fragments with a 0.7 s pause merged
-into one turn; interrupting a long reply and waiting for the queued correction
-after the interrupted reply's text ends; short noise during a reply; a failing
-assistant; a rejected Soniox key; Stop during a reply; starting again after Stop;
-release of the microphone and audio; the timing panel; console errors and content
-security policy violations. It doesn't exercise steering or the Cancel button,
-because the demo assistant supports neither. Every scenario runs in demo mode against real Soniox
-with synthetic speech from a fake microphone, and no real assistant is
-contacted. It prints the delays it measured and leaves screenshots for desktop,
-tablet and phone widths, trace JSON and server logs in `checks/output`.
+It covers typed turns, including `/stop` sent as ordinary text; spoken English,
+Greek and mixed turns; a short pause inside a sentence; an unfinished sentence;
+two spoken fragments with a 0.7 s pause merged into one turn; interrupting a long
+reply and waiting for the queued correction after the interrupted reply's text
+ends; short noise during a reply; a failing assistant; a rejected Soniox key;
+Stop during a reply; starting again after Stop; release of the microphone and
+audio; the timing panel; console errors and content security policy violations.
+It doesn't exercise steering, because the demo assistant doesn't support it.
+Every scenario runs in demo mode against real Soniox with synthetic speech from a
+fake microphone, and no real assistant is contacted. It prints the delays it
+measured and leaves screenshots for desktop, tablet and phone widths, trace JSON
+and server logs in `checks/output`.
 
 Measured delays use the synthetic microphone tap and the page's audio output
 clock. The local speech detector can fire about 300 ms early at the quiet end of a
@@ -252,6 +239,6 @@ A person still has to check, with real keys:
 7. Against a real Stavrobot: interrupt a long reply with a correction and check
    that the correction waits until the earlier reply finishes, then stop it and
    check the error shown.
-8. With `STAVROBOT_STEER=true`: correct a reply while a slow tool runs, then
-   cancel one with the button and one with `/stop`. Check what the tool actually
+8. With `STAVROBOT_STEER=true`: correct a reply while a slow tool runs, type
+   `/stop` as an ordinary message, then press Stop. Check what the tool actually
    did.

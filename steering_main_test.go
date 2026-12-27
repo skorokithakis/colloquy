@@ -15,20 +15,33 @@ import (
 
 // steeringCall is one request to the substitute Stavrobot, answered by the test.
 type steeringCall struct {
-	message, stopTarget string
-	send                chan string // An empty string ends the response.
-	abandoned           chan struct{}
+	message    string
+	stopHeader string
+	send       chan string // An empty string ends the response.
+	abandoned  chan struct{}
+}
+
+func (c steeringCall) sendData(t *testing.T, data string) {
+	t.Helper()
+	select {
+	case c.send <- data:
+	case <-c.abandoned:
+		t.Fatal("reply stream closed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out writing reply stream")
+	}
 }
 
 // write sends one completion chunk. extra holds further top-level members.
-func (c steeringCall) write(id, delta, finish, extra string) {
-	c.send <- `data: {"id":"` + id + `","choices":[{"delta":{` + delta + `},"finish_reason":` + finish + `}]` + extra + "}\n\n"
+func (c steeringCall) write(t *testing.T, id, delta, finish, extra string) {
+	t.Helper()
+	c.sendData(t, `data: {"id":"`+id+`","choices":[{"delta":{`+delta+`},"finish_reason":`+finish+`}]`+extra+"}\n\n")
 }
 
-func (c steeringCall) done(id, extra string) {
-	c.write(id, "", `"stop"`, extra)
-	c.send <- "data: [DONE]\n\n"
-	c.send <- ""
+func (c steeringCall) done(t *testing.T, id, extra string) {
+	t.Helper()
+	c.write(t, id, "", `"stop"`, extra)
+	c.sendData(t, "data: [DONE]\n\n")
 }
 
 func startSteeringApplication(t *testing.T) (chan steeringCall, *browser) {
@@ -40,8 +53,15 @@ func startSteeringApplication(t *testing.T) (chan steeringCall, *browser) {
 			http.Error(writer, "bad request", http.StatusBadRequest)
 			return
 		}
-		call := steeringCall{body.Messages[0].Content, request.Header.Get("X-Stavrobot-Stop"), make(chan string), make(chan struct{})}
+		call := steeringCall{
+			message:    body.Messages[0].Content,
+			stopHeader: request.Header.Get("X-Stavrobot-Stop"),
+			send:       make(chan string),
+			abandoned:  make(chan struct{}),
+		}
 		defer close(call.abandoned)
+		// The substitute advertises the removed stop capability, which the client
+		// must ignore.
 		writer.Header().Set("X-Stavrobot-Stop", "true")
 		calls <- call
 		for {
@@ -52,6 +72,9 @@ func startSteeringApplication(t *testing.T) (chan steeringCall, *browser) {
 				}
 				io.WriteString(writer, data)
 				writer.(http.Flusher).Flush()
+				if data == "data: [DONE]\n\n" {
+					return
+				}
 			case <-request.Context().Done():
 				return
 			}
@@ -79,7 +102,7 @@ func submit(t *testing.T, calls chan steeringCall, b *browser, text, id string) 
 	if call.message != text {
 		t.Fatalf("Stavrobot received %q, want %q", call.message, text)
 	}
-	call.write(id, `"role":"assistant"`, "null", "")
+	call.write(t, id, `"role":"assistant"`, "null", "")
 	return call
 }
 
@@ -121,13 +144,13 @@ func TestSteeringMergesCorrectionsInEitherOrder(t *testing.T) {
 
 			merge := func() {
 				for _, correction := range []string{"B", "C"} {
-					first.write("A", "", "null", `,"stavrobot":{"event":"steering_applied","request":"`+correction+`"}`)
+					first.write(t, "A", "", "null", `,"stavrobot":{"event":"steering_applied","request":"`+correction+`"}`)
 				}
-				first.write("A", `"content":"Done in blue with tabs. "`, "null", "")
+				first.write(t, "A", `"content":"Done in blue with tabs. "`, "null", "")
 			}
 			acknowledge := func() {
-				second.done("B", `,"stavrobot":{"event":"steered","into":"A"}`)
-				third.done("C", `,"stavrobot":{"event":"steered","into":"A"}`)
+				second.done(t, "B", `,"stavrobot":{"event":"steered","into":"A"}`)
+				third.done(t, "C", `,"stavrobot":{"event":"steered","into":"A"}`)
 			}
 			if markersFirst {
 				merge()
@@ -142,7 +165,7 @@ func TestSteeringMergesCorrectionsInEitherOrder(t *testing.T) {
 			if got := b.await("segment.start").Data; got.Turn != 3 || got.Text != "Done in blue with tabs." {
 				t.Fatalf("spoken = %+v", got)
 			}
-			first.done("A", "")
+			first.done(t, "A", "")
 			b.awaitReplyEnd(3)
 			if len(calls) != 0 {
 				t.Error("a message was sent twice")
@@ -155,12 +178,12 @@ func TestSteeringLateCorrectionSurvivesFailure(t *testing.T) {
 	calls, b := startSteeringApplication(t)
 	first := submit(t, calls, b, "build it", "A")
 	second := submit(t, calls, b, "too late", "B")
-	second.write("B", `"content":"Its own answer. "`, "null", "")
-	second.done("B", "")
+	second.write(t, "B", `"content":"Its own answer. "`, "null", "")
+	second.done(t, "B", "")
 	b.awaitDelta(2, "Its own answer. ")
 	b.awaitReplyEnd(2)
 
-	first.send <- "" // The stream breaks off.
+	first.sendData(t, "") // The stream breaks off.
 	if got := b.await("error").Data.Component; got != "responder" {
 		t.Fatalf("component = %q", got)
 	}
@@ -170,28 +193,38 @@ func TestSteeringLateCorrectionSurvivesFailure(t *testing.T) {
 	}
 }
 
-func TestSteeringCancelThenDisconnect(t *testing.T) {
+// Typed /stop during an active reply is an ordinary correction, even when the
+// substitute still advertises the removed stop capability.
+func TestSteeringSendsStopAsOrdinaryText(t *testing.T) {
+	calls, b := startSteeringApplication(t)
+	first := submit(t, calls, b, "build it", "A")
+	first.write(t, "A", `"content":"Working. "`, "null", "")
+	b.awaitDelta(1, "Working. ")
+
+	second := submit(t, calls, b, "/stop", "B")
+	if second.stopHeader != "" {
+		t.Fatalf("X-Stavrobot-Stop request header = %q", second.stopHeader)
+	}
+
+	// The correction joins the original reply, which stays open.
+	second.done(t, "B", `,"stavrobot":{"event":"steered","into":"A"}`)
+	first.write(t, "A", "", "null", `,"stavrobot":{"event":"steering_applied","request":"B"}`)
+	first.write(t, "A", `"content":"Updated. "`, "null", "")
+	b.awaitReplyEnd(1)
+	b.awaitDelta(2, "Updated. ")
+	first.done(t, "A", "")
+	b.awaitReplyEnd(2)
+	if len(calls) != 0 {
+		t.Error("a message was sent twice")
+	}
+}
+
+func TestSteeringDisconnectReleasesStreams(t *testing.T) {
 	calls, b := startSteeringApplication(t)
 	first := submit(t, calls, b, "long job", "A")
 	second := submit(t, calls, b, "correction", "B")
-
-	b.send(`{"type":"input.cancel","data":{"turn":1}}`)
-	control := nextCall(t, calls)
-	if control.message != "/stop" || control.stopTarget != "A" {
-		t.Fatalf("control = %q for %q", control.message, control.stopTarget)
-	}
-	control.done("stop", `,"stavrobot":{"event":"stopped"}`)
-	b.awaitReplyEnd(1)
-	// The unconfirmed correction is not inferred to be steered; it ends only
-	// when its own stream reports stopped.
-	second.done("B", `,"stavrobot":{"event":"stopped"}`)
-	b.awaitReplyEnd(2)
-	abandoned := []chan struct{}{first.abandoned, second.abandoned}
-
-	// The session carries on, and closing it releases what is still running.
-	next := submit(t, calls, b, "next job", "C")
 	b.socket.Close(websocket.StatusNormalClosure, "")
-	for _, channel := range append(abandoned, next.abandoned) {
+	for _, channel := range []chan struct{}{first.abandoned, second.abandoned} {
 		select {
 		case <-channel:
 		case <-time.After(5 * time.Second):
