@@ -1,5 +1,7 @@
 # Colloquy
 
+[![Vibe-coded: 7 out of 11](https://skorokithakis.github.io/viberater/meter/7.svg)](https://skorokithakis.github.io/viberater/)
+
 A single-user voice conversation with Stavrobot in the browser. The server holds
 all provider credentials; the browser only talks to the server.
 
