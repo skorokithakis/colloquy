@@ -131,7 +131,7 @@ func main() {
 		log.Fatal(err)
 	}
 	recognizer.URL = speechURL + "/recognize"
-	synthesizer, err := soniox.NewSynthesizer(settings.SonioxAPIKey, settings.SonioxVoice, settings.SonioxRegion)
+	synthesizer, err := soniox.NewSynthesizer(settings.SonioxAPIKey, settings.SonioxVoice, settings.SonioxRegion, settings.SonioxSpeed)
 	if err != nil {
 		log.Fatal(err)
 	}

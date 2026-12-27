@@ -14,6 +14,9 @@ import (
 const (
 	defaultAddress   = "127.0.0.1:8737"
 	defaultTurnGrace = 800 * time.Millisecond
+	// minimumSonioxSpeed and maximumSonioxSpeed bound SONIOX_SPEED.
+	minimumSonioxSpeed = 0.7
+	maximumSonioxSpeed = 1.3
 	// MinimumTokenLength and MaximumTokenLength bound COLLOQUY_TOKEN in bytes.
 	MinimumTokenLength = 32
 	MaximumTokenLength = 1024
@@ -79,6 +82,9 @@ type Config struct {
 	SonioxVoice  string
 	// SonioxRegion is empty for the US.
 	SonioxRegion string
+	// SonioxSpeed is the speaking rate from 0.7 to 1.3. Zero omits the field,
+	// leaving Soniox's default.
+	SonioxSpeed float64
 
 	// Demo replaces the assistant with a local responder. The Stavrobot
 	// settings are then left empty.
@@ -113,6 +119,11 @@ func Load(demo bool) (Config, error) {
 		return Config{}, err
 	}
 	config.TurnGrace = turnGrace
+	speed, err := parseSonioxSpeed(os.Getenv("SONIOX_SPEED"))
+	if err != nil {
+		return Config{}, err
+	}
+	config.SonioxSpeed = speed
 	host, _, err := net.SplitHostPort(config.Address)
 	if err != nil {
 		return Config{}, fmt.Errorf("COLLOQUY_ADDRESS: %w", err)
@@ -139,6 +150,19 @@ func Load(demo bool) (Config, error) {
 		return Config{}, fmt.Errorf("COLLOQUY_ORIGIN must be http(s)://host[:port] with nothing after it")
 	}
 	return config, nil
+}
+
+func parseSonioxSpeed(value string) (float64, error) {
+	if value == "" {
+		return 0, nil
+	}
+	speed, err := strconv.ParseFloat(value, 64)
+	// Written as a negated range so that NaN, which fails every comparison, is
+	// rejected too.
+	if err != nil || !(speed >= minimumSonioxSpeed && speed <= maximumSonioxSpeed) {
+		return 0, fmt.Errorf("SONIOX_SPEED must be a number from %g to %g", minimumSonioxSpeed, maximumSonioxSpeed)
+	}
+	return speed, nil
 }
 
 func parseTurnGrace(value string) (time.Duration, error) {

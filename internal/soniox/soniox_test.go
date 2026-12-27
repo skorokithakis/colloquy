@@ -108,7 +108,7 @@ func TestRecognitionSeparatesStableTextFromTurnEnd(t *testing.T) {
 
 func synthesizer(t *testing.T, url string) *Synthesizer {
 	t.Helper()
-	synthesizer, err := NewSynthesizer("key", "Adrian", "")
+	synthesizer, err := NewSynthesizer("key", "Adrian", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,6 +330,25 @@ func TestPreparedConnectionWaitsInsteadOfDiallingAgain(t *testing.T) {
 	}
 }
 
+func TestSynthesisSendsSpeed(t *testing.T) {
+	url, received := fake(t, 2,
+		`{"audio":"AQI=","audio_end":true,"stream_id":"phrase"}`,
+		`{"terminated":true,"stream_id":"phrase"}`,
+	)
+	synth, err := NewSynthesizer("key", "Adrian", "", 1.2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synth.URL = url
+	if err := synth.Synthesize(testContext(t), "Hello", func([]byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"stream_id":"phrase","model":"tts-rt-v2","language":"en","voice":"Adrian","audio_format":"pcm_s16le","sample_rate":24000,"speed":1.2}`
+	if got := <-received; got != want {
+		t.Errorf("configuration = %s", got)
+	}
+}
+
 func TestSynthesisFailures(t *testing.T) {
 	for name, responses := range map[string][]string{
 		"provider error":    {`{"error_code":400,"error_type":"invalid_request"}`},
@@ -371,7 +390,7 @@ func TestRegionSelectsTheHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		synthesizer, err := NewSynthesizer("key", "Adrian", region)
+		synthesizer, err := NewSynthesizer("key", "Adrian", region, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -117,3 +117,40 @@ func TestLoadTurnGrace(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadSonioxSpeed(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  float64
+		valid bool
+	}{
+		{"default", "", 0, true},
+		{"minimum", "0.7", 0.7, true},
+		{"maximum", "1.3", 1.3, true},
+		{"decimal", "1.15", 1.15, true},
+		{"below range", "0.69", 0, false},
+		{"above range", "1.31", 0, false},
+		{"zero", "0", 0, false},
+		{"negative", "-1", 0, false},
+		{"invalid", "abc", 0, false},
+		{"nan", "NaN", 0, false},
+		{"infinity", "Inf", 0, false},
+		{"whitespace", " 1.0", 0, false},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("SONIOX_SPEED", test.value)
+			t.Setenv("COLLOQUY_ADDRESS", "")
+			t.Setenv("COLLOQUY_ORIGIN", "")
+			t.Setenv("COLLOQUY_TOKEN", "")
+			config, err := Load(true)
+			if (err == nil) != test.valid {
+				t.Fatalf("Load(%q) error = %v", test.value, err)
+			}
+			if test.valid && config.SonioxSpeed != test.want {
+				t.Fatalf("SonioxSpeed = %v, want %v", config.SonioxSpeed, test.want)
+			}
+		})
+	}
+}

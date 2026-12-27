@@ -28,6 +28,7 @@ const (
 type Synthesizer struct {
 	apiKey config.Secret
 	voice  string
+	speed  float64
 	// URL is the WebSocket endpoint. Tests point it at a local substitute.
 	URL string
 }
@@ -38,9 +39,10 @@ var (
 )
 
 // NewSynthesizer returns a synthesizer that authenticates with apiKey and
-// speaks with voice, a built-in voice name or a cloned voice identifier. The key
-// must belong to a project in region (empty for the US).
-func NewSynthesizer(apiKey config.Secret, voice, region string) (*Synthesizer, error) {
+// speaks with voice, a built-in voice name or a cloned voice identifier, at
+// speed (zero leaves Soniox's default). The key must belong to a project in
+// region (empty for the US).
+func NewSynthesizer(apiKey config.Secret, voice, region string, speed float64) (*Synthesizer, error) {
 	if apiKey == "" {
 		return nil, errors.New("SONIOX_API_KEY is required")
 	}
@@ -51,16 +53,17 @@ func NewSynthesizer(apiKey config.Secret, voice, region string) (*Synthesizer, e
 	if err != nil {
 		return nil, err
 	}
-	return &Synthesizer{apiKey: apiKey, voice: voice, URL: url}, nil
+	return &Synthesizer{apiKey: apiKey, voice: voice, speed: speed, URL: url}, nil
 }
 
 type synthesisConfig struct {
-	StreamID    string `json:"stream_id"`
-	Model       string `json:"model"`
-	Language    string `json:"language"`
-	Voice       string `json:"voice"`
-	AudioFormat string `json:"audio_format"`
-	SampleRate  int    `json:"sample_rate"`
+	StreamID    string  `json:"stream_id"`
+	Model       string  `json:"model"`
+	Language    string  `json:"language"`
+	Voice       string  `json:"voice"`
+	AudioFormat string  `json:"audio_format"`
+	SampleRate  int     `json:"sample_rate"`
+	Speed       float64 `json:"speed,omitempty"`
 }
 
 type synthesisText struct {
@@ -204,6 +207,7 @@ func (s *Synthesizer) speak(ctx context.Context, socket *websocket.Conn, text st
 		Voice:       s.voice,
 		AudioFormat: "pcm_s16le",
 		SampleRate:  protocol.OutputSampleRate,
+		Speed:       s.speed,
 	}); err != nil {
 		return err
 	}

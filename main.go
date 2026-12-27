@@ -113,7 +113,7 @@ func newProviders(settings config.Config) (providers, error) {
 	if err != nil {
 		return providers{}, err
 	}
-	synthesizer, err := soniox.NewSynthesizer(settings.SonioxAPIKey, settings.SonioxVoice, settings.SonioxRegion)
+	synthesizer, err := soniox.NewSynthesizer(settings.SonioxAPIKey, settings.SonioxVoice, settings.SonioxRegion, settings.SonioxSpeed)
 	if err != nil {
 		return providers{}, err
 	}

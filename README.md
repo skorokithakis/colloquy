@@ -52,6 +52,7 @@ not start without the required ones.
 | `SONIOX_API_KEY` | Required. Key for a Soniox project in the region set by `SONIOX_REGION`. |
 | `SONIOX_VOICE` | Required. A Soniox voice name or cloned voice identifier. |
 | `SONIOX_REGION` | Optional. [Region](https://soniox.com/docs/data-residency) of the Soniox project: `eu`, `jp` or `in`. Empty means US. |
+| `SONIOX_SPEED` | Optional. Speaking rate from `0.7` to `1.3`; `1.0` is normal. Empty means Soniox's default. Non-numeric or out-of-range values stop the server from starting. |
 | `STAVROBOT_URL` | Required except in demo mode. Base URL of Stavrobot's OpenAI-compatible API, **including `/v1`**. Use HTTPS unless it is on the same machine. |
 | `STAVROBOT_API_KEY` | Required except in demo mode. Stavrobot credential. |
 | `STAVROBOT_MODEL` | Optional. Model name to request. |
@@ -93,7 +94,7 @@ come from the Compose environment, so a deployment needs at least:
 
 Generate a token with `openssl rand -hex 32`; any 32 to 1024 visible ASCII
 characters without spaces work. `COLLOQUY_ORIGIN` must be the public HTTPS
-origin browsers use. `SONIOX_REGION`, `STAVROBOT_MODEL` and
+origin browsers use. `SONIOX_REGION`, `SONIOX_SPEED`, `STAVROBOT_MODEL` and
 `COLLOQUY_TURN_GRACE_MS` are optional. The server refuses to start without the
 required settings, including `COLLOQUY_TOKEN`. Build and start it with
 `docker compose up -d --build`.

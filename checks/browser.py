@@ -1052,7 +1052,11 @@ def run_scenario(playwright: Playwright, executable: Path, name: str) -> Result:
         result.check(line in log, f"the server did not log {line!r}")
     if not leaked:
         result.measurements["server log lines about failures"] = [
-            line[20:] for line in log.splitlines() if "demo mode" not in line and " open " not in line
+            line[20:]
+            for line in log.splitlines()
+            if "demo mode" not in line
+            and " open " not in line
+            and not line[20:].startswith(("turn ", "synthesis:"))
         ]
     return result
 
