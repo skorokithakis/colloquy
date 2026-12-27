@@ -94,7 +94,7 @@ come from the Compose environment, so a deployment needs at least:
 Generate a token with `openssl rand -hex 32`; any 32 to 1024 visible ASCII
 characters without spaces work. `COLLOQUY_ORIGIN` must be the public HTTPS
 origin browsers use. `SONIOX_REGION`, `STAVROBOT_MODEL` and
-`COLLOQUY_TURN_GRACE_MS` are optional. Compose refuses to start without the
+`COLLOQUY_TURN_GRACE_MS` are optional. The server refuses to start without the
 required settings, including `COLLOQUY_TOKEN`. Build and start it with
 `docker compose up -d --build`.
 

@@ -6,14 +6,17 @@ services:
     restart: unless-stopped
     ports:
       - "${COLLOQUY_PUBLISH_ADDRESS:-127.0.0.1}:8737:8737"
+    # Required settings use ${VAR:-}, not ${VAR:?}, because Compose checks
+    # ${VAR:?} on every command, so `docker compose logs` or `ps` would fail
+    # without the secrets in the shell. The server validates them at startup.
     environment:
       COLLOQUY_ADDRESS: 0.0.0.0:8737
-      COLLOQUY_ORIGIN: ${COLLOQUY_ORIGIN:?COLLOQUY_ORIGIN is required}
-      COLLOQUY_TOKEN: ${COLLOQUY_TOKEN:?COLLOQUY_TOKEN is required}
+      COLLOQUY_ORIGIN: ${COLLOQUY_ORIGIN:-}
+      COLLOQUY_TOKEN: ${COLLOQUY_TOKEN:-}
       COLLOQUY_TURN_GRACE_MS: ${COLLOQUY_TURN_GRACE_MS:-}
-      SONIOX_API_KEY: ${SONIOX_API_KEY:?SONIOX_API_KEY is required}
-      SONIOX_VOICE: ${SONIOX_VOICE:?SONIOX_VOICE is required}
+      SONIOX_API_KEY: ${SONIOX_API_KEY:-}
+      SONIOX_VOICE: ${SONIOX_VOICE:-}
       SONIOX_REGION: ${SONIOX_REGION:-}
-      STAVROBOT_URL: ${STAVROBOT_URL:?STAVROBOT_URL is required}
-      STAVROBOT_API_KEY: ${STAVROBOT_API_KEY:?STAVROBOT_API_KEY is required}
+      STAVROBOT_URL: ${STAVROBOT_URL:-}
+      STAVROBOT_API_KEY: ${STAVROBOT_API_KEY:-}
       STAVROBOT_MODEL: ${STAVROBOT_MODEL:-}
