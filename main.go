@@ -100,7 +100,7 @@ func newProviders(settings config.Config) (providers, error) {
 	}
 	var responder provider.Responder = demo.New()
 	if !settings.Demo {
-		responder, err = stavrobot.New(settings.StavrobotURL, settings.StavrobotAPIKey, settings.StavrobotModel, settings.StavrobotSteer)
+		responder, err = stavrobot.New(settings.StavrobotURL, settings.StavrobotAPIKey, settings.StavrobotModel)
 		if err != nil {
 			return providers{}, err
 		}

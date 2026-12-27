@@ -15,11 +15,8 @@ var (
 	_ provider.Steering          = (*steeringSession)(nil)
 )
 
-// OpenSteering returns a steering session, or nil when steering is disabled.
+// OpenSteering returns a steering session.
 func (c *Client) OpenSteering() provider.Steering {
-	if !c.steer {
-		return nil
-	}
 	return &steeringSession{
 		client:  c,
 		ids:     map[string]uint32{},
@@ -113,7 +110,7 @@ func (s *steeringSession) Respond(ctx context.Context, request uint32, text stri
 		s.mu.Unlock()
 	}()
 
-	response, err := s.client.sendCompletion(ctx, text, true)
+	response, err := s.client.sendCompletion(ctx, text)
 	if err != nil {
 		return err
 	}

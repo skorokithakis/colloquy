@@ -37,7 +37,7 @@ Case and punctuation do not matter. Replies arrive one word every 150 ms.
 
 Demo mode has no [steering](#steering).
 
-Assistant requests are serialized in demo mode too. A message typed or spoken
+Assistant requests are serialized in demo mode. A message typed or spoken
 while a reply streams waits until that reply finishes, then runs in order.
 Interrupting stops the audio at once, and the interrupted reply's text keeps
 arriving while the later message waits.
@@ -55,7 +55,6 @@ not start without the required ones.
 | `STAVROBOT_URL` | Required except in demo mode. Base URL of Stavrobot's OpenAI-compatible API, **including `/v1`**. Use HTTPS unless it is on the same machine. |
 | `STAVROBOT_API_KEY` | Required except in demo mode. Stavrobot credential. |
 | `STAVROBOT_MODEL` | Optional. Model name to request. |
-| `STAVROBOT_STEER` | Optional. `true` turns on [steering](#steering). Default `false`. Any other value stops the server from starting. Ignored in demo mode. |
 | `COLLOQUY_ADDRESS` | Listen address. Default `127.0.0.1:8737`. |
 | `COLLOQUY_ORIGIN` | The one origin browsers may use. Default `http://` plus the address. Required if the address is not loopback. |
 | `COLLOQUY_TURN_GRACE_MS` | Optional. Whole number of milliseconds a finalized spoken turn waits for resumed speech before it is submitted. Default `800`. `0` disables the hold. Negative, non-numeric or overflowing values stop the server from starting. |
@@ -68,9 +67,9 @@ proxy in front that keeps the `Host` header, and set `COLLOQUY_ORIGIN` to its
 
 ## Steering
 
-With `STAVROBOT_STEER=true`, a correction reaches Stavrobot while it's still
-working on your last message. It needs a Stavrobot whose OpenAI-compatible API
-supports steering, so leave it off unless yours does.
+With Stavrobot, steering is always on and a correction reaches Stavrobot while
+it's still working on your last message. It needs a Stavrobot whose
+OpenAI-compatible API supports steering. Demo mode has no steering.
 
 Type or say the correction as usual. Colloquy sends it as soon as Stavrobot has
 started answering the message before it, without waiting for the reply to end.
@@ -124,21 +123,16 @@ is governed by their settings and terms.
 
 ## Limitations
 
-These come from what Stavrobot's API currently offers. The first two apply
-without [steering](#steering), which is the default and the only
-behaviour in demo mode:
+The first two apply only in demo mode, which has no [steering](#steering):
 
 - Messages are sent in order, one assistant request at a time. The next message
-  waits locally until the previous request has finished or failed. A request with
-  no response headers after 30 seconds is reported as failed, and later messages
-  then proceed. A reply that keeps streaming holds later messages until it ends
-  or you press Stop.
+  waits locally until the previous request has finished or failed. A reply that
+  keeps streaming holds later messages until it ends or you press Stop.
 - A correction does not steer work in progress. Interrupting stops speech only,
   so the earlier reply's text keeps arriving and the correction waits in the queue
-  until the earlier request finishes or fails. Earlier work, including tool
-  actions, continues.
+  until the earlier request finishes or fails.
 
-These apply either way:
+These apply in both modes:
 
 - Messages Stavrobot produces outside a request, such as reminders, never reach
   Colloquy.
@@ -175,16 +169,16 @@ And in speech:
     go test -race ./...
 
 The Go tests use local substitutes for Soniox and Stavrobot, plus fake providers
-for the session controller. They cover serial request ordering and overlap,
-failure recovery, dropping queued requests and held speech on stop, interruption,
-turn grace merging, delayed recognition, noise, withdrawn continuations,
-recognition failure, zero grace, duplicate endpoints and config parsing. For
-steering they cover long-running tools, several corrections in either reporting
-order, late corrections, lost acknowledgements, interruptions, turn grace,
-disconnects and cleanup. They also check that `/stop` goes to Stavrobot as
-ordinary text. They do not run the page's JavaScript, and none of them talks to a
-real Stavrobot. The shared contracts are in
-[docs/contracts.md](docs/contracts.md).
+for the session controller. They cover steering with settings from the
+environment, long-running tools, several corrections in either reporting order,
+late corrections, lost acknowledgements, interruptions, turn grace, disconnects
+and cleanup, and the serialized queue in demo mode. They also cover failure
+recovery, dropping queued requests and held speech on stop, delayed recognition,
+noise, withdrawn continuations, recognition failure, zero grace, duplicate
+endpoints and config parsing. They check that every Stavrobot request sends the
+steering header and that `/stop` goes to Stavrobot as ordinary text. They do not
+run the page's JavaScript, and none of them talks to a real Stavrobot. The shared
+contracts are in [docs/contracts.md](docs/contracts.md).
 
 ## Live checks
 
@@ -236,9 +230,8 @@ A person still has to check, with real keys:
 5. Play replies through speakers, to see whether the echo makes the assistant
    interrupt itself.
 6. Check that the browser's recording indicator turns off after Stop.
-7. Against a real Stavrobot: interrupt a long reply with a correction and check
-   that the correction waits until the earlier reply finishes, then stop it and
-   check the error shown.
-8. With `STAVROBOT_STEER=true`: correct a reply while a slow tool runs, type
-   `/stop` as an ordinary message, then press Stop. Check what the tool actually
-   did.
+7. Against a real Stavrobot: correct a reply while a slow tool runs, type
+   `/stop` as an ordinary message, wait until Stavrobot has received it, then
+   press Stop. The correction changes the reply in progress, `/stop` is sent as
+   ordinary text, and Stop ends the local session without asking Stavrobot to
+   cancel the tool.

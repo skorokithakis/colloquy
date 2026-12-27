@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ type simulation struct {
 	recognition chan string // Responses for the recognizer to send.
 	messages    chan string // What Stavrobot was asked.
 	released    chan string // Provider requests that the application abandoned.
+	nextID      atomic.Uint32
 }
 
 func (s *simulation) recognize(writer http.ResponseWriter, request *http.Request) {
@@ -101,15 +104,16 @@ func (s *simulation) respond(writer http.ResponseWriter, request *http.Request) 
 		http.Error(writer, providerDetail, http.StatusInternalServerError)
 		return
 	}
+	id := fmt.Sprintf("chatcmpl-%d", s.nextID.Add(1))
 	content, _ := json.Marshal(reply)
-	io.WriteString(writer, ": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"content\":"+string(content)+"}}]}\n\n")
+	io.WriteString(writer, ": keepalive\n\ndata: {\"id\":\""+id+"\",\"choices\":[{\"delta\":{\"content\":"+string(content)+"}}]}\n\n")
 	writer.(http.Flusher).Flush()
 	if message == "keep talking" {
 		<-request.Context().Done()
 		s.released <- "reply"
 		return
 	}
-	io.WriteString(writer, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	io.WriteString(writer, "data: {\"id\":\""+id+"\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 }
 
 func startApplication(t *testing.T) (*simulation, string) {
@@ -126,7 +130,11 @@ func startApplication(t *testing.T) (*simulation, string) {
 
 func startApplicationWith(t *testing.T, configure func(stavrobotURL string) (config.Config, error)) (*simulation, string) {
 	t.Helper()
-	s := &simulation{make(chan string), make(chan string, 20), make(chan string, 20)}
+	s := &simulation{
+		recognition: make(chan string),
+		messages:    make(chan string, 20),
+		released:    make(chan string, 20),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/recognize", s.recognize)
 	mux.HandleFunc("/synthesize", s.synthesize)
@@ -376,30 +384,32 @@ func TestProviderFailures(t *testing.T) {
 	}
 }
 
-func TestSerializesAssistantRequests(t *testing.T) {
-	s, origin := startApplication(t)
-	b := connect(t, origin)
+func TestSteeringAlwaysOnFromSettings(t *testing.T) {
+	calls, b := startSteeringApplicationWith(t, func(stavrobotURL string) (config.Config, error) {
+		t.Setenv("SONIOX_API_KEY", "key")
+		t.Setenv("SONIOX_VOICE", "voice")
+		t.Setenv("SONIOX_REGION", "")
+		t.Setenv("COLLOQUY_ADDRESS", "")
+		t.Setenv("COLLOQUY_ORIGIN", "")
+		t.Setenv("STAVROBOT_URL", stavrobotURL)
+		t.Setenv("STAVROBOT_API_KEY", "key")
+		return loadSettings(nil)
+	})
 	b.typeText("keep talking")
-	for b.await("turn.submitted").Data.Turn != 1 {
+	first := nextCall(t, calls)
+	if first.message != "keep talking" || first.steerHeader != "true" {
+		t.Fatalf("first request = %q with X-Stavrobot-Steer %q", first.message, first.steerHeader)
 	}
-	b.await("reply.delta")
-	if got := receive(t, s.messages); got != "keep talking" {
-		t.Fatalf("Stavrobot received %q", got)
-	}
+	first.write(t, "A", `"role":"assistant"`, "null", "")
+
 	b.typeText("meanwhile")
-	for b.await("turn.submitted").Data.Turn != 2 {
+	second := nextCall(t, calls)
+	if second.message != "meanwhile" || second.steerHeader != "true" {
+		t.Fatalf("second request = %q with X-Stavrobot-Steer %q", second.message, second.steerHeader)
 	}
-	select {
-	case got := <-s.messages:
-		t.Fatalf("Stavrobot received %q before the previous reply finished", got)
-	case <-time.After(100 * time.Millisecond):
-	}
-	b.socket.Close(websocket.StatusNormalClosure, "")
-	select {
-	case got := <-s.messages:
-		t.Fatalf("Stavrobot received queued message %q after disconnect", got)
-	case <-time.After(100 * time.Millisecond):
-	}
+
+	first.write(t, "A", `"content":"Still here. "`, "null", "")
+	b.awaitDelta(1, "Still here. ")
 }
 
 func TestDisconnectReleasesProviders(t *testing.T) {
@@ -446,7 +456,7 @@ func awaitFreeSlot(t *testing.T, origin string) {
 	}
 }
 
-func TestSerializesAfterResponderFailure(t *testing.T) {
+func TestContinuesAfterResponderFailure(t *testing.T) {
 	s, origin := startApplication(t)
 	b := connect(t, origin)
 	b.typeText("fail reply")

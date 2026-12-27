@@ -37,13 +37,12 @@ type Client struct {
 	apiKey   config.Secret
 	model    string
 	http     *http.Client
-	steer    bool
 }
 
 // New returns a client for the API at baseURL, which includes the version path,
 // such as "https://stavrobot.example.com/v1". An empty model leaves the choice
 // to Stavrobot.
-func New(baseURL string, apiKey config.Secret, model string, steer bool) (*Client, error) {
+func New(baseURL string, apiKey config.Secret, model string) (*Client, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
 		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -59,7 +58,6 @@ func New(baseURL string, apiKey config.Secret, model string, steer bool) (*Clien
 		endpoint: parsed.JoinPath("chat/completions").String(),
 		apiKey:   apiKey,
 		model:    model,
-		steer:    steer,
 		http: &http.Client{
 			Transport: transport,
 			// Following a 307 or 308 would submit the message a second time.
@@ -81,9 +79,12 @@ type completionRequest struct {
 
 // Respond implements provider.Responder. Stavrobot keeps the conversation
 // history, so only the new message is sent. Errors omit everything the server
-// wrote, because they are logged.
+// wrote, because they are logged. The session controller always uses
+// OpenSteering for Stavrobot, so this exists only to satisfy
+// provider.Responder; removing it would mean changing how the controller
+// receives its responder, which was not worth it.
 func (c *Client) Respond(ctx context.Context, text string, emit func(text string) error) error {
-	response, err := c.sendCompletion(ctx, text, false)
+	response, err := c.sendCompletion(ctx, text)
 	if err != nil {
 		return err
 	}
@@ -114,7 +115,7 @@ type chunk struct {
 	} `json:"stavrobot"`
 }
 
-func (c *Client) sendCompletion(ctx context.Context, text string, steer bool) (*http.Response, error) {
+func (c *Client) sendCompletion(ctx context.Context, text string) (*http.Response, error) {
 	body, err := json.Marshal(completionRequest{
 		Model:    c.model,
 		Messages: []message{{Role: "user", Content: text}},
@@ -130,9 +131,7 @@ func (c *Client) sendCompletion(ctx context.Context, text string, steer bool) (*
 	request.Header.Set("Authorization", "Bearer "+c.apiKey.Reveal())
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "text/event-stream")
-	if steer {
-		request.Header.Set("X-Stavrobot-Steer", "true")
-	}
+	request.Header.Set("X-Stavrobot-Steer", "true")
 	response, err := c.http.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {

@@ -52,8 +52,6 @@ type Config struct {
 	StavrobotURL    string
 	StavrobotAPIKey Secret
 	StavrobotModel  string
-	// StavrobotSteer opts in to steering corrections into active replies.
-	StavrobotSteer bool
 }
 
 // Load reads the settings from the environment. With demo, it does not read the
@@ -71,11 +69,6 @@ func Load(demo bool) (Config, error) {
 		config.StavrobotURL = os.Getenv("STAVROBOT_URL")
 		config.StavrobotAPIKey = Secret(os.Getenv("STAVROBOT_API_KEY"))
 		config.StavrobotModel = os.Getenv("STAVROBOT_MODEL")
-		steer, err := parseSteer(os.Getenv("STAVROBOT_STEER"))
-		if err != nil {
-			return Config{}, err
-		}
-		config.StavrobotSteer = steer
 	}
 	if config.Address == "" {
 		config.Address = defaultAddress
@@ -104,17 +97,6 @@ func Load(demo bool) (Config, error) {
 		return Config{}, fmt.Errorf("COLLOQUY_ORIGIN must be http(s)://host[:port] with nothing after it")
 	}
 	return config, nil
-}
-
-func parseSteer(value string) (bool, error) {
-	switch value {
-	case "", "false":
-		return false, nil
-	case "true":
-		return true, nil
-	default:
-		return false, fmt.Errorf("STAVROBOT_STEER must be true or false")
-	}
 }
 
 func parseTurnGrace(value string) (time.Duration, error) {

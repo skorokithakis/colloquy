@@ -17,7 +17,7 @@ func newClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	client, err := New(server.URL+"/v1/", "test-key", "test-model", false)
+	client, err := New(server.URL+"/v1/", "test-key", "test-model")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestRespondFragmentedStream(t *testing.T) {
 	client := newClient(t, func(writer http.ResponseWriter, request *http.Request) {
 		body, _ := io.ReadAll(request.Body)
 		want := `{"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true}`
-		if request.URL.Path != "/v1/chat/completions" || request.Header.Get("Authorization") != "Bearer test-key" || request.Header.Get("X-Stavrobot-Steer") != "" || string(body) != want {
+		if request.URL.Path != "/v1/chat/completions" || request.Header.Get("Authorization") != "Bearer test-key" || request.Header.Get("X-Stavrobot-Steer") != "true" || string(body) != want {
 			t.Errorf("request: %s %s", request.URL.Path, body)
 		}
 		stream(writer,

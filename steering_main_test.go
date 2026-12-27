@@ -15,10 +15,11 @@ import (
 
 // steeringCall is one request to the substitute Stavrobot, answered by the test.
 type steeringCall struct {
-	message    string
-	stopHeader string
-	send       chan string // An empty string ends the response.
-	abandoned  chan struct{}
+	message     string
+	steerHeader string
+	stopHeader  string
+	send        chan string // An empty string ends the response.
+	abandoned   chan struct{}
 }
 
 func (c steeringCall) sendData(t *testing.T, data string) {
@@ -46,6 +47,18 @@ func (c steeringCall) done(t *testing.T, id, extra string) {
 
 func startSteeringApplication(t *testing.T) (chan steeringCall, *browser) {
 	t.Helper()
+	return startSteeringApplicationWith(t, func(stavrobotURL string) (config.Config, error) {
+		return config.Config{
+			SonioxAPIKey:    "key",
+			SonioxVoice:     "voice",
+			StavrobotURL:    stavrobotURL,
+			StavrobotAPIKey: "key",
+		}, nil
+	})
+}
+
+func startSteeringApplicationWith(t *testing.T, configure func(stavrobotURL string) (config.Config, error)) (chan steeringCall, *browser) {
+	t.Helper()
 	calls := make(chan steeringCall, 10)
 	assistant := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		var body struct{ Messages []struct{ Content string } }
@@ -54,10 +67,11 @@ func startSteeringApplication(t *testing.T) (chan steeringCall, *browser) {
 			return
 		}
 		call := steeringCall{
-			message:    body.Messages[0].Content,
-			stopHeader: request.Header.Get("X-Stavrobot-Stop"),
-			send:       make(chan string),
-			abandoned:  make(chan struct{}),
+			message:     body.Messages[0].Content,
+			steerHeader: request.Header.Get("X-Stavrobot-Steer"),
+			stopHeader:  request.Header.Get("X-Stavrobot-Stop"),
+			send:        make(chan string),
+			abandoned:   make(chan struct{}),
 		}
 		defer close(call.abandoned)
 		// The substitute advertises the removed stop capability, which the client
@@ -83,13 +97,7 @@ func startSteeringApplication(t *testing.T) (chan steeringCall, *browser) {
 	// Registered first, so it runs after the application has let go of its streams.
 	t.Cleanup(assistant.Close)
 	_, origin := startApplicationWith(t, func(string) (config.Config, error) {
-		return config.Config{
-			SonioxAPIKey:    "key",
-			SonioxVoice:     "voice",
-			StavrobotURL:    assistant.URL + "/v1",
-			StavrobotAPIKey: "key",
-			StavrobotSteer:  true,
-		}, nil
+		return configure(assistant.URL + "/v1")
 	})
 	return calls, connect(t, origin)
 }

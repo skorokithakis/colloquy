@@ -128,15 +128,13 @@ held speech.
 - `Synthesize` is cancelled through its context when its audio becomes obsolete.
 - `Respond` is not cancelled by an interruption, because the agent may be running
   tools. Cancel it only when the session ends. Never repeat a submission.
-- Without steering, only one `Respond` is active per session, in demo mode as well as with
-  Stavrobot. Later submissions stay in a local ordered queue until the active
-  `Respond` returns, whether it completed or failed. The queue has no fixed length
-  or timeout; a reply that keeps streaming holds later requests until it ends or
-  the session stops. Interruption stops audio and mutes queued replies too, while
+- In demo mode, which has no steering, only one `Respond` is active per session.
+  Later submissions stay in a local ordered queue until the active `Respond`
+  returns, whether it completed or failed. The queue has no fixed length or
+  timeout; a reply that keeps streaming holds later requests until it ends or the
+  session stops. Interruption stops audio and mutes queued replies too, while
   their reply text still arrives. Stopping the session drops queued requests; a
-  request already sent may still have been acted on. A responder must bound its
-  wait for response headers (Stavrobot: 30 seconds) without limiting a running
-  reply.
+  request already sent may still have been acted on.
 - At most 32 phrases wait to be spoken. A reply that overflows is spoken up to
   that point, an `error` says so, and its full text is still delivered.
 - After a `recognizer` error, held finalized speech is submitted, the transcript
@@ -150,8 +148,8 @@ held speech.
 
 ## Steering
 
-Off unless the responder returns a `Steering` session, which the Stavrobot client
-does with `STAVROBOT_STEER=true`. Demo mode never does.
+Always on with Stavrobot, whose client always returns a `Steering` session. Demo
+mode never does.
 
 Wire protocol with Stavrobot:
 
@@ -170,6 +168,9 @@ Wire protocol with Stavrobot:
   its reply is retained while an earlier stream could still send
   `steering_applied` for it. If all earlier streams end without that marker, the
   reply fails.
+
+Stavrobot has 30 seconds to send response headers, which bounds a stalled request
+without limiting a running reply.
 
 The controller follows `steering_applied` markers to route each stream's text to
 the right turn. Colloquy never sends a stop control request, and `/stop` is

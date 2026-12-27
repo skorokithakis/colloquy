@@ -17,7 +17,7 @@ func newSteeringClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	client, err := New(server.URL+"/v1/", "test-key", "test-model", true)
+	client, err := New(server.URL+"/v1/", "test-key", "test-model")
 	if err != nil {
 		t.Fatal(err)
 	}
