@@ -87,6 +87,24 @@ function addSpeech(parent, speaker) {
   return text;
 }
 
+/**
+ * The live transcript and the composer sit below the conversation, so scrolling
+ * to the newest turn alone would leave them off screen during a long reply. We
+ * keep the composer in view, not the page bottom, because the Timing panel below
+ * it can be taller than a phone screen. We follow only if the composer was on
+ * screen just before the change, so scrolling up to reread a reply is not undone
+ * by the next delta. The check runs before each change rather than in a scroll
+ * listener, because a delta can arrive before the browser fires the scroll event.
+ *
+ * @param {() => void} change
+ */
+function followComposer(change) {
+  const bottom = view.composer.getBoundingClientRect().bottom;
+  const following = bottom >= 0 && bottom <= window.innerHeight + 50;
+  change();
+  if (following) view.composer.scrollIntoView({block: "nearest"});
+}
+
 /** @param {boolean} ready */
 function setInputEnabled(ready) {
   view.message.disabled = !ready;
@@ -98,9 +116,11 @@ function setInputEnabled(ready) {
  * @param {string} provisional
  */
 function showTranscript(stable, provisional) {
-  view.stable.textContent = stable;
-  view.provisional.textContent = provisional;
-  view.transcript.hidden = !stable && !provisional;
+  followComposer(() => {
+    view.stable.textContent = stable;
+    view.provisional.textContent = provisional;
+    view.transcript.hidden = !stable && !provisional;
+  });
 }
 
 class Session {
@@ -235,13 +255,14 @@ class Session {
         break;
       case "reply.delta": {
         const turn = this.#turn(message.data.turn);
-        turn.reply ??= addSpeech(turn.element, "Assistant");
-        turn.reply.textContent += message.data.text;
+        followComposer(() => {
+          turn.reply ??= addSpeech(turn.element, "Assistant");
+          turn.reply.textContent += message.data.text;
+        });
         if (!turn.heardText) {
           turn.heardText = true;
           showElapsed(view.timing.text, turn.submitted);
         }
-        turn.element.scrollIntoView({block: "nearest"});
         break;
       }
       case "reply.end":
@@ -273,8 +294,7 @@ class Session {
   #addTurn({turn, text, source}) {
     const element = document.createElement("li");
     addSpeech(element, "You").textContent = text;
-    view.conversation.append(element);
-    element.scrollIntoView({block: "nearest"});
+    followComposer(() => view.conversation.append(element));
     this.#turns.set(turn, {submitted: performance.now(), element, reply: null, heardText: false, heardAudio: false});
     if (source !== "speech") return;
     showTranscript("", "");
