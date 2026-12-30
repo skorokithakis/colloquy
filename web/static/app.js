@@ -299,8 +299,8 @@ class Session {
     const change = this.#detector.process(new Int16Array(frame));
     if (this.#detector.speaking && this.#detector.loud) this.#lastSpeech = performance.now();
     if (change === "started") {
-      if (this.#playback.unplayed) this.#interrupted = performance.now();
-      this.#playback.pause();
+      if (this.#playback.unplayed && this.#interrupted === null) this.#interrupted = performance.now();
+      this.#playback.duck();
       this.#send("speech.started");
       view.microphone.textContent = "Hearing speech";
     }
@@ -366,7 +366,7 @@ class Session {
         this.#playback.end(message.data.segment);
         break;
       case "playback.resume":
-        if (this.#playback.resume()) this.#finishInterruption();
+        if (this.#playback.unduck()) this.#finishInterruption();
         break;
       case "playback.cancel":
         this.#playback.cancel(message.data.throughSegment);

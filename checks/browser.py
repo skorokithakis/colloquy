@@ -21,7 +21,6 @@ import argparse
 import array
 import contextlib
 import hashlib
-import itertools
 import json
 import os
 import random
@@ -58,6 +57,7 @@ WAVE_SECONDS = 120
 # The page's microphone signal is digital silence between utterances.
 MICROPHONE_LOUD = 0.01
 OUTPUT_AUDIBLE = 0.001
+DUCKED_GAIN = 0.25
 # The page's detector and this script's tap see the same speech through
 # different frame sizes and thresholds. The detector also raises its noise floor
 # during long speech, so it can miss the quiet end of a sentence and count from up
@@ -87,24 +87,27 @@ SAMPLES: dict[str, tuple[str, str]] = {
 # security policy would forbid.
 #
 # The microphone is tapped with a ScriptProcessorNode, which is deprecated and
-# can skip audio. The output must not be: it has to be known exactly what played
-# before a suspension of the context and what after. ScriptProcessorNode loses and
-# repeats buffers, and its callbacks can run long after their audio was rendered,
-# so the output is instead read through a MediaStreamTrackProcessor, which queues
-# every sample. Beside the audio it carries a counter from the same graph, whose
-# every sample is its own frame number on the context's clock.
+# can skip audio. The output must not be: it has to be known exactly which output
+# samples played and which gain was applied to them. ScriptProcessorNode loses
+# and repeats buffers, and its callbacks can run long after their audio was
+# rendered, so the output is instead read through a MediaStreamTrackProcessor,
+# which queues every sample. Beside the audio it carries a counter from the same
+# graph, whose every sample is its own frame number on the context's clock.
 #
-# The clock is read when resume() is called, because it is certainly at rest then;
-# at the statechange event the last frames may not be counted yet. Wall times
-# follow from the frame number and from the typical (median) delay of delivery
-# between the same two suspensions. The quickest delay would not do: rendering
-# runs ahead in bursts, which would place audio before the resume() that let it
-# play.
+# The page ducks playback with a gain node instead of suspending its audio
+# context, so check.gainChanges records each value set on the gain of the node
+# that feeds the destination. Suspensions are still tracked for delivery delay
+# correction should the browser suspend the context for its own reasons. Wall
+# times follow from the frame number and from the typical (median) delay of
+# delivery between the same two suspensions, which is one interval when none
+# occur. The quickest delay would not do: rendering runs ahead in bursts, which
+# would place audio before the change that let it play.
 INSTRUMENTATION = """
 (() => {
   const check = window.check = {
     microphone: [], outputTaps: [], earlierOutputTaps: [], sent: [], received: [], violations: [],
     tracks: [], contexts: [], states: [], streams: [], outputLatency: null,
+    outputGainParameters: [], gainChanges: [],
   };
   const now = () => performance.now();
   document.addEventListener("securitypolicyviolation", (event) => {
@@ -234,10 +237,24 @@ INSTRUMENTATION = """
     });
   });
 
+  const value = Object.getOwnPropertyDescriptor(AudioParam.prototype, "value");
+  Object.defineProperty(AudioParam.prototype, "value", {
+    configurable: value.configurable,
+    enumerable: value.enumerable,
+    get() {
+      return value.get.call(this);
+    },
+    set(newValue) {
+      if (check.outputGainParameters.includes(this)) check.gainChanges.push({at: now(), value: newValue});
+      return value.set.call(this, newValue);
+    },
+  });
+
   const observers = new WeakMap();
   AudioNode.prototype.connect = function (target, ...rest) {
     const result = originalConnect.call(this, target, ...rest);
     if (target instanceof AudioDestinationNode && check.contexts.includes(this.context)) {
+      if (this instanceof GainNode) check.outputGainParameters.push(this.gain);
       const {audio, observed} = observers.get(this.context);
       if (!check.outputTaps.includes(observed)) check.outputTaps.push(observed);
       originalConnect.call(this, audio);
@@ -582,7 +599,8 @@ def browser_session(playwright: Playwright, origin: str, sound: Path, result: Re
             trace = session.evaluate(
                 "({sent: check.sent, received: check.received, states: check.states, streams: check.streams, "
                 "outputLatency: check.outputLatency, microphone: check.microphone, output: check.output(), "
-                "outputTaps: check.outputTaps, earlierOutputTaps: check.earlierOutputTaps})"
+                "outputTaps: check.outputTaps, earlierOutputTaps: check.earlierOutputTaps, "
+                "gainChanges: check.gainChanges})"
             )
             (OUTPUT / f"{result.name}-trace.json").write_text(json.dumps(trace))
             result.failures.extend(session.evaluate("check.recordingFaults()"))
@@ -660,32 +678,67 @@ def check_no_errors(session: Session) -> None:
     session.result.check(not errors, f"page shows errors: {errors}")
 
 
-def silenced(session: Session, onset: float) -> tuple[float, float]:
-    """Return when audible output stopped after onset, and when it came back.
+def duck_change(session: Session, onset: float) -> dict[str, float]:
+    """Return the first gain change that ducks playback around onset."""
+    # The microphone tap can report onset slightly late on the main thread.
+    change = next(
+        (
+            change
+            for change in session.evaluate("check.gainChanges")
+            if change["at"] >= onset - 300 and change["value"] < 1
+        ),
+        None,
+    )
+    if change is None:
+        raise CheckFailed("playback was not ducked")
+    return change
 
-    Gaps shorter than 300 ms are part of speech.
-    """
-    blocks = session.audible(onset - 300, float("inf"))
-    for before, after in itertools.pairwise(blocks):
-        if before[1] >= onset and after[0] - before[1] > 300:
-            return before[1], after[0]
-    raise CheckFailed("output did not go silent and come back")
+
+def ducked_at(session: Session, onset: float) -> float:
+    return duck_change(session, onset)["at"]
 
 
-def playback_clock_evidence(session: Session, onset: float, until: float) -> dict[str, Any]:
-    """Describe the suspension that silenced the output and what was delivered late."""
+def output_delivery_allowance(session: Session) -> float:
+    """How long rendered audio may still play after a cancel or confirmation."""
+    latency = session.evaluate("check.outputLatency")
+    if not latency:
+        return 100
+    # Rendering runs ahead in bursts, so allow at least the late-delivery threshold.
+    return max(100, (latency["base"] + latency["output"]) * 1000)
+
+
+def restored_at(session: Session, ducked: float) -> float:
+    """Return when playback returned to full volume after the duck at ducked."""
+    restored = next(
+        (
+            change["at"]
+            for change in session.evaluate("check.gainChanges")
+            if change["at"] >= ducked and change["value"] == 1
+        ),
+        None,
+    )
+    if restored is None:
+        raise CheckFailed("playback was not restored to full volume")
+    return restored
+
+
+def duck_evidence(session: Session, onset: float, until: float) -> dict[str, Any]:
+    """Describe the duck that lowered the output and what was delivered late."""
     # In one evaluation, because audio goes on arriving.
-    snapshot = session.evaluate("({taps: check.outputTaps, wall: check.output()})")
-    [tap], wall = snapshot["taps"], snapshot["wall"]
-    suspended = next(pause["position"] for pause in tap["suspensions"] if pause["resumed"] > onset)
+    snapshot = session.evaluate("({taps: check.outputTaps, wall: check.output(), gains: check.gainChanges})")
+    [tap], wall, gains = snapshot["taps"], snapshot["wall"], snapshot["gains"]
     late = [
-        (round((suspended - position) * 1000, 1), round(level, 3))
+        (round(position, 4), round(level, 3))
         for (position, arrived, level), block in zip(tap["quanta"], wall, strict=True)
         if level > OUTPUT_AUDIBLE and onset < arrived < until and arrived - block[1] > 100
     ]
     return {
-        "playback suspended at, context seconds": [round(pause["position"], 4) for pause in tap["suspensions"]],
-        "audible quanta delivered over 100 ms late, (ms before the suspension, level)": late,
+        "playback gain changes, (ms after onset, gain)": [
+            (round(change["at"] - onset, 1), change["value"])
+            for change in gains
+            if onset <= change["at"] <= until
+        ],
+        "audible quanta delivered over 100 ms late, (context seconds, level)": late,
     }
 
 
@@ -783,12 +836,31 @@ def interruption(session: Session) -> None:
     story, onset = story_then_sound(session)
     correction = session.wait_turn(2, 40)
     check_transcript(result, correction, SAMPLES["interruption"][1])
+    ducked = ducked_at(session, onset)
+    result.measurements["ONSET OF INTERRUPTING SPEECH TO DUCKED OUTPUT, ms"] = round(ducked - onset)
+    result.check(ducked - onset < 1000, f"output stayed at full volume {ducked - onset:.0f} ms after speech started")
     silent_blocks = session.audible(onset, correction["at"])
     if not silent_blocks:
         raise CheckFailed("nothing was playing when the speech started")
-    silent = silent_blocks[-1][1]
+    cancels = session.messages("playback.cancel")
+    if cancels:
+        silent = cancels[0]["at"] + output_delivery_allowance(session)
+    else:
+        # Ducked playback continues, so a short reply can drain before
+        # recognition confirms the interruption and correctly get no cancel.
+        confirmation = next(
+            (
+                message
+                for message in session.messages("transcript")
+                if message["at"] >= onset
+                and (message["data"]["stable"] or message["data"]["provisional"])
+            ),
+            None,
+        )
+        if confirmation is None:
+            raise CheckFailed("the interruption was never recognized")
+        silent = confirmation["at"] + output_delivery_allowance(session)
     result.measurements["ONSET OF INTERRUPTING SPEECH TO SILENT OUTPUT, ms"] = round(silent - onset)
-    result.check(silent - onset < 1000, f"output stayed audible {silent - onset:.0f} ms after speech started")
     result.measurements["silence before the correction was submitted, ms"] = round(correction["at"] - silent)
 
     # The assistant answers one message at a time, so the correction is answered
@@ -832,7 +904,7 @@ def interruption(session: Session) -> None:
     ]
     result.check(not late, f"the interrupted reply was spoken again: {late}")
     measurements = result.measurements
-    measurements.update(playback_clock_evidence(session, onset, answered))
+    measurements.update(duck_evidence(session, onset, answered))
     measurements["story sent to end of its text, ms"] = round(story_end - story["at"])
     measurements["interrupted reply grew after the correction, characters"] = grown
     measurements["silence while the correction waited, ms"] = round(answered - silent)
@@ -844,7 +916,6 @@ def interruption(session: Session) -> None:
     measurements["end of the story's text to correction's first audible output, ms"] = round(output[0][0] - story_end)
     measurements["correction submitted to its first audible output, ms"] = round(output[0][0] - correction["at"])
     result.check(len(session.turns()) == 2, f"turns: {[t['text'] for t in session.turns()]}")
-    result.check(bool(session.messages("playback.cancel")), "no playback.cancel")
     shown = session.page.locator("#conversation li").first.inner_text()
     result.check(session.reply(story["turn"]) in shown, "the interrupted reply's text is not shown")
     result.measurements["panel"] = session.panel()
@@ -861,8 +932,23 @@ def noise(session: Session) -> None:
     result = session.result
     _story, onset = story_then_sound(session)
     session.wait("check.received.some((m) => m.type === 'playback.resume')", "playback.resume", 15)
-    resume = session.messages("playback.resume")[0]["at"]
-    session.wait_audible(resume, 5)
+    duck = duck_change(session, onset)
+    ducked = duck["at"]
+    session.wait(
+        f"check.gainChanges.some((change) => change.at >= {ducked} && change.value === 1)",
+        "playback returned to full volume",
+        5,
+    )
+    restored = restored_at(session, ducked)
+    resumes = [m for m in session.messages("playback.resume") if m["at"] >= ducked]
+    if not resumes:
+        raise CheckFailed("no playback.resume after the duck")
+    final_resume = resumes[-1]["at"]
+    result.check(
+        restored >= final_resume,
+        f"playback returned to full volume {final_resume - restored:.0f} ms before the final playback.resume",
+    )
+    session.wait_audible(final_resume, 5)
     interrupted = [m["data"]["segment"] for m in session.messages("segment.start") if m["at"] < resume]
     finished_segments = (
         "check.sent.filter((m) => m.type === 'playback.progress' && m.data.finished).map((m) => m.data.segment)"
@@ -873,14 +959,16 @@ def noise(session: Session) -> None:
     )
     loud = [b for b in session.blocks("microphone") if b[2] > MICROPHONE_LOUD]
     sound_end = loud[-1][1]
-    silent, resumed = silenced(session, onset)
+    during = session.audible(ducked, restored)
+    result.check(bool(during), "output was silent while ducked")
+    result.check(duck["value"] == DUCKED_GAIN, f"playback was ducked to gain {duck['value']}")
     result.measurements["noise length seen by the page, ms"] = round(sound_end - onset)
-    result.measurements["noise onset to silent output, ms"] = round(silent - onset)
-    result.measurements["end of noise to audible output again, ms"] = round(resumed - sound_end)
-    result.check(silent - onset < 1000, f"output stayed audible {silent - onset:.0f} ms after the noise started")
+    result.measurements["noise onset to ducked output, ms"] = round(ducked - onset)
+    result.measurements["end of noise to full volume again, ms"] = round(restored - sound_end)
+    result.check(ducked - onset < 1000, f"output stayed at full volume {ducked - onset:.0f} ms after the noise started")
     result.check(not session.messages("playback.cancel"), "the noise cancelled playback")
     result.check(len(session.turns()) == 1, f"turns: {[t['text'] for t in session.turns()]}")
-    result.measurements["segments begun before the pause ended, all finished"] = str(interrupted)
+    result.measurements["segments begun before the duck ended, all finished"] = str(interrupted)
     result.check(not session.messages("error"), f"errors: {session.errors()}")
     result.measurements["panel"] = session.panel()
     result.check(result.measurements["panel"]["interruption"] != "–", "the panel shows no interruption")

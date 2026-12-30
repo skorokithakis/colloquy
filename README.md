@@ -222,8 +222,9 @@ And in speech:
 - Each spoken phrase is synthesized in one language, chosen by whether Greek or
   Latin letters prevail. Words in the other language may be mispronounced, as
   may Greek written in Latin letters.
-- If detected sound continues for 5 seconds with no recognized words, paused
-  speech resumes.
+- Detected sound lowers reply audio instead of pausing it. If detected sound
+  continues for 5 seconds with no recognized words, the audio returns to full
+  volume.
 
 ## Development
 
@@ -286,11 +287,12 @@ and server logs in `checks/output`.
 Measured delays use the synthetic microphone tap and the page's audio output
 clock. The local speech detector can fire about 300 ms early at the quiet end of a
 sentence, so the panel check allows 150 ms early and 400 ms late. Playback timing
-uses the median delivery delay between audio-context suspensions. Synthetic speech
-and Soniox recognition vary between runs, so checks use tolerance thresholds and a
-transcript word recall of at least 0.8. The checks do not exercise a real
-microphone, speaker echo, other browsers, a real microphone permission refusal or a
-real Stavrobot.
+uses the median delivery delay of the page's audio output, and the interruption
+and noise checks watch the playback gain lower and return to full volume.
+Synthetic speech and Soniox recognition vary between runs, so checks use
+tolerance thresholds and a transcript word recall of at least 0.8. The checks
+do not exercise a real microphone, speaker echo, other browsers, a real
+microphone permission refusal or a real Stavrobot.
 
 A person still has to check, with real keys:
 

@@ -2,6 +2,9 @@
 
 const SAMPLE_RATE = 24000;
 const PROGRESS_INTERVAL_MILLISECONDS = 200;
+// Lowering the gain instead of suspending the context keeps playback moving
+// while sound is being judged, so background noise never freezes the reply.
+const DUCKED_GAIN = 0.25;
 
 /**
  * @typedef {{buffer: AudioBuffer, source: AudioBufferSourceNode, start: number}} Chunk
@@ -12,11 +15,12 @@ const PROGRESS_INTERVAL_MILLISECONDS = 200;
 /** Plays reply segments in order and reports how much of each was heard. */
 export class Playback {
   #context = new AudioContext();
+  #gain = this.#context.createGain();
   /** @type {Map<number, Segment>} */
   #segments = new Map();
   #cancelledThrough = 0;
   #queuedUntil = 0;
-  #pauses = 0;
+  #ducks = 0;
   #report;
   #timer;
 
@@ -26,6 +30,7 @@ export class Playback {
    */
   constructor(report) {
     this.#report = report;
+    this.#gain.connect(this.#context.destination);
     this.#timer = setInterval(() => this.#reportProgress(), PROGRESS_INTERVAL_MILLISECONDS);
   }
 
@@ -61,25 +66,25 @@ export class Playback {
     return this.#queuedUntil > this.#context.currentTime;
   }
 
-  pause() {
-    this.#pauses++;
-    void this.#context.suspend();
+  duck() {
+    this.#ducks++;
+    if (this.#ducks === 1) this.#gain.gain.value = DUCKED_GAIN;
     this.#reportProgress();
   }
 
   /**
-   * Answers one pause. Playback continues once every pause has been answered.
-   * @returns {boolean} True if playback continues.
+   * Answers one duck. Playback returns to full volume once every duck has been answered.
+   * @returns {boolean} True if playback returned to full volume.
    */
-  resume() {
-    if (this.#pauses > 0) this.#pauses--;
-    if (this.#pauses > 0) return false;
-    void this.#context.resume();
+  unduck() {
+    if (this.#ducks > 0) this.#ducks--;
+    if (this.#ducks > 0) return false;
+    this.#gain.gain.value = 1;
     return true;
   }
 
   /**
-   * Discards cancelled segments. A pause stays in effect.
+   * Discards cancelled segments. A duck stays in effect.
    * @param {number} throughSegment
    */
   cancel(throughSegment) {
@@ -116,7 +121,7 @@ export class Playback {
   #schedule(buffer) {
     const source = this.#context.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.#context.destination);
+    source.connect(this.#gain);
     const start = Math.max(this.#queuedUntil, this.#context.currentTime);
     source.start(start);
     this.#queuedUntil = start + buffer.duration;

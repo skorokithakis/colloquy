@@ -355,7 +355,7 @@ func TestFalseInterruption(t *testing.T) {
 	h.disconnect()
 }
 
-func TestConfirmedSpeechStaysPausedUntilItEnds(t *testing.T) {
+func TestConfirmedSpeechStaysDuckedUntilItEnds(t *testing.T) {
 	quick := patient
 	quick.speechLimit = 200 * time.Millisecond
 	h := start(t, quick)
@@ -375,12 +375,12 @@ func TestConfirmedSpeechStaysPausedUntilItEnds(t *testing.T) {
 	h.expect(protocol.ReplyDelta{Turn: 2, Text: "Typed reply. "})
 	receive(t, h.synthesizer)
 	if len(h.connection.out) != 0 {
-		t.Fatalf("pause ended early: %+v", <-h.connection.out)
+		t.Fatalf("duck ended early: %+v", <-h.connection.out)
 	}
 	h.client(protocol.SpeechEnded{})
 	h.expect(protocol.PlaybackResume{})
 
-	// Words that arrive after local speech ends release the pause at once.
+	// Words that arrive after local speech ends release the duck at once.
 	h.speechStarted()
 	h.client(protocol.SpeechEnded{})
 	h.hear("late", false)
@@ -388,7 +388,7 @@ func TestConfirmedSpeechStaysPausedUntilItEnds(t *testing.T) {
 	h.disconnect()
 }
 
-func TestEarlierBoundaryKeepsNewerSpeechPaused(t *testing.T) {
+func TestEarlierBoundaryKeepsNewerSpeechDucked(t *testing.T) {
 	quick := patient
 	quick.quietGrace = 10 * time.Millisecond
 	h := start(t, quick)

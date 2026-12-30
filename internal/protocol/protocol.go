@@ -41,7 +41,7 @@ type TextInput struct {
 	Text string `json:"text"`
 }
 
-// SpeechStarted reports that the browser detected speech and paused playback.
+// SpeechStarted reports that the browser detected speech and ducked playback.
 type SpeechStarted struct{}
 
 // SpeechEnded reports that the browser's speech detector went quiet.
@@ -232,7 +232,7 @@ type SegmentEnd struct {
 	Segment uint32 `json:"segment"`
 }
 
-// PlaybackResume answers one SpeechStarted, ending the pause it caused.
+// PlaybackResume answers one SpeechStarted, ending the duck it caused.
 type PlaybackResume struct{}
 
 // PlaybackCancel tells the browser to discard every segment up to and

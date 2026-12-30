@@ -70,7 +70,7 @@ Binary frames are mono signed 16-bit little-endian PCM:
 | Type | Data | Meaning |
 |---|---|---|
 | `input.text` | `text` | A typed message. |
-| `speech.started` | | Local detection fired; playback is already paused. |
+| `speech.started` | | Local detection fired; playback is already ducked (lowered). |
 | `speech.ended` | | Local detection went quiet. Not a turn boundary. |
 | `playback.progress` | `segment`, `playedMilliseconds`, `finished` | Send when a segment starts, periodically, and when it finishes. |
 | `tools.declare` | `tools` | One optional list of OpenAI function tools, before any other input. |
@@ -89,7 +89,7 @@ Binary frames are mono signed 16-bit little-endian PCM:
 | `reply.spoken` | `turn` | All audio for this turn has finished or was discarded. Sent once per turn, after its `reply.end`. |
 | `segment.start` | `turn`, `segment`, `text` | Audio for this segment follows. |
 | `segment.end` | `segment` | All audio for this segment was sent. |
-| `playback.resume` | | Answers one `speech.started`. |
+| `playback.resume` | | Answers one `speech.started`, ending the duck it caused. |
 | `playback.cancel` | `throughSegment` | Discard all segments up to and including this one. |
 | `error` | `component`, `message` | `recognizer`, `synthesizer`, `responder` or `session`. |
 
@@ -105,7 +105,7 @@ cancelled segment may never get `segment.end`. `throughSegment` is 0 when no
 segment has been sent.
 
 `playback.cancel` affects audio only. Reply text keeps arriving for the turn. It
-never ends a pause: it may be unrelated to the speech that caused one.
+never ends a duck: it may be unrelated to the speech that caused one.
 
 The server holds back further synthesis until earlier segments are reported
 `finished`, so every segment that got `segment.end` and was not cancelled must
@@ -115,8 +115,8 @@ its partial audio plays out.
 The server sends `reply.spoken` once per turn, after that turn's `reply.end`,
 when no phrase for the turn is queued or being synthesized and every segment of
 the turn was reported `finished` or discarded by `playback.cancel`. A turn that
-never produced audio gets it as soon as it ends. Paused playback delays it until
-the remaining segments finish or are discarded.
+never produced audio gets it as soon as it ends. Ducked playback continues, so a
+duck does not delay it; only the remaining segments must finish or be discarded.
 
 ## Synthesis preparation
 
@@ -140,19 +140,19 @@ opening time for that phrase.
 
 ## Interruption
 
-1. The browser detects speech, pauses at once and sends `speech.started`.
+1. The browser detects speech, ducks playback at once and sends `speech.started`.
 2. The controller decides whether it was speech. Recognized words confirm it,
    and it sends `playback.cancel` if any audio is unplayed.
 3. The server sends exactly one `playback.resume` for every `speech.started`,
    even when nothing was playing. For confirmed speech it waits for
-   `speech.ended`, so replies to typed input stay paused while the user talks.
-   A turn boundary releases a pause only when local detection is quiet, because
+   `speech.ended`, so replies to typed input stay ducked while the user talks.
+   A turn boundary releases a duck only when local detection is quiet, because
    it may belong to earlier speech. Words that trail `speech.ended` release it
    at once.
-   With no words it follows after a short wait. Typed input never ends a pause.
-4. The browser continues only when it has a `playback.resume` for each
-   `speech.started` it sent, so an answer to an earlier detection cannot resume
-   audio over later speech.
+   With no words it follows after a short wait. Typed input never ends a duck.
+4. The browser returns to full volume only when it has a `playback.resume` for
+   each `speech.started` it sent, so an answer to an earlier detection cannot
+   restore full volume during later speech.
 
 A turn is submitted only for typed input or a recognizer `EndOfTurn` with
 nonempty text. Stable text alone is not a finished turn.

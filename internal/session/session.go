@@ -225,7 +225,7 @@ type controller struct {
 	// unanswered counts the speech.started messages awaiting playback.resume.
 	unanswered   int
 	userSpeaking bool
-	// confirmed says words were recognized during the pause, which therefore
+	// confirmed says words were recognized during the duck, which therefore
 	// lasts until the user stops.
 	confirmed    bool
 	interruption *time.Timer
@@ -724,7 +724,7 @@ func (c *controller) flushPending() error {
 }
 
 // confirmSpeech handles newly recognized words. Words that trail the end of
-// detected speech release the pause at once.
+// detected speech release the duck at once.
 func (c *controller) confirmSpeech() error {
 	if err := c.interrupt(); err != nil {
 		return err
@@ -737,7 +737,7 @@ func (c *controller) confirmSpeech() error {
 	return nil
 }
 
-// answerQuietSpeech releases the pause at a turn boundary. A boundary may belong
+// answerQuietSpeech releases the duck at a turn boundary. A boundary may belong
 // to earlier speech than the user's current one, so while the user is speaking
 // only speech.ended releases it.
 func (c *controller) answerQuietSpeech() error {
@@ -768,9 +768,9 @@ func (c *controller) interrupt() error {
 	return c.finishSpokenTurns()
 }
 
-// answerSpeech releases the browser's pause for every speech.started so far. It
+// answerSpeech releases the browser's duck for every speech.started so far. It
 // follows any playback.cancel, so that obsolete audio is gone before playback
-// continues.
+// returns to full volume.
 func (c *controller) answerSpeech() error {
 	c.interruption.Stop()
 	c.confirmed = false
